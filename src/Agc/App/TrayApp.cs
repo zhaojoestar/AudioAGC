@@ -1,0 +1,120 @@
+using System.Drawing;
+using System.Windows.Forms;
+using Agc.Dsp;
+
+namespace Agc.App;
+
+public sealed class TrayApp : ApplicationContext
+{
+    private readonly AgcConfig _config;
+    private readonly string _configPath;
+    private readonly DeviceManager _devices;
+    private readonly Pipeline _pipeline;
+    private readonly AudioEngine _engine;
+    private readonly IAgcLogger _log;
+
+    private readonly NotifyIcon _icon;
+    private bool _paused;
+    private bool _lowVolumeNotified;
+
+    public TrayApp(AgcConfig config, string configPath, DeviceManager devices,
+        Pipeline pipeline, AudioEngine engine, IAgcLogger log)
+    {
+        _config = config; _configPath = configPath; _devices = devices;
+        _pipeline = pipeline; _engine = engine; _log = log;
+
+        _icon = new NotifyIcon
+        {
+            Icon = SystemIcons.Application,          // 可由后续资源替换
+            Text = "AGC · 音量自动稳定中",
+            Visible = true
+        };
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("启动/暂停自动音量", null, (_, _) => TogglePause());
+        _pausedMenuItem = menu.Items[0];
+        menu.Items.Add("设置...", null, (_, _) => ShowSettings());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("退出", null, (_, _) => { _icon.Visible = false; Application.Exit(); });
+        _icon.ContextMenuStrip = menu;
+        _icon.DoubleClick += (_, _) => ShowSettings();
+    }
+
+    private ToolStripItem _pausedMenuItem = null!;
+    private SettingsWindow? _settingsWindow;
+
+    private void TogglePause()
+    {
+        _paused = !_paused;
+        _pipeline.Enabled = !_paused;
+        _pausedMenuItem.Text = _paused ? "恢复自动音量" : "启动/暂停自动音量";
+        _icon.Text = _paused ? "AGC · 已暂停（旁路）" : "AGC · 音量自动稳定中";
+        _log.Info(_paused ? "user paused (bypass)" : "user resumed");
+    }
+
+    private void ShowSettings()
+    {
+        if (_settingsWindow == null || _settingsWindow.IsDisposed)
+        {
+            _settingsWindow = new SettingsWindow(_config, _configPath, _devices, _pipeline, _engine, this);
+            _settingsWindow.Show();
+        }
+        else { _settingsWindow.BringToFront(); }
+    }
+
+    /// 首启向导：先检测声卡，缺则引导下载；再询问设默认；再询问自启
+    public void RunFirstRunGuide()
+    {
+        bool cable = _devices.IsVirtualCablePresent();
+        if (!cable)
+        {
+            var r = MessageBox.Show(
+                "未检测到 VB-Cable 虚拟声卡。\n\n请先访问 vb-audio.com/Cable 下载并安装 VB-CABLE，安装完成后点击“确定”。",
+                "AGC - 需要虚拟声卡", MessageBoxButtons.OKCancel, MessageBoxIcon.Error);
+            if (r != DialogResult.OK)
+            {
+                // 未安装则跳过启动流水线，先允许用户配置
+                _log.Warning("first-run: cable not installed; pipeline not started");
+                return;
+            }
+        }
+
+        try { _engine.Start(); }
+        catch (Exception ex)
+        {
+            MessageBox.Show("无法启动音频引擎：\n" + ex.Message, "AGC", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        if (_devices.IsVirtualCablePresent() && MessageBox.Show(
+                "将 VB-Cable 设为默认输出设备（推荐）？\n若想亲自控制，也可从系统设置手动修改。",
+                "AGC - 默认设备", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+        {
+            try
+            {
+                var dev = _devices.GetVirtualCableDevice();
+                if (dev != null) _devices.SetDefaultPlaybackDevice(dev.ID);
+            }
+            catch (Exception ex) { MessageBox.Show("自动设置失败，请手动设置：设置 → 系统 → 声音 → 输出设备。\n" + ex.Message, "AGC", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        }
+
+        if (MessageBox.Show("开机自动启动 AGC？", "AGC - 开机自启", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+        {
+            _config.Autostart = true;
+            Autostart.Apply(true);
+        }
+    }
+
+    /// 每 100ms 调用的 UI 状态刷新（由 Program 的 Timer 驱动）
+    public void OnTickUi()
+    {
+        if (_paused) return;
+        var snap = _pipeline.Snapshot();
+        if (snap.AtPositiveClamp && _config.LowVolumeNotify && !_lowVolumeNotified)
+        {
+            _lowVolumeNotified = true;
+            _icon.ShowBalloonTip(5000, "AGC", "主音量可能过低：增益已到上限，建议调高系统音量。", ToolTipIcon.Warning);
+            _config.LowVolumeNotify = false;      // 一次性；设置窗可重新开启
+            ConfigStore.Save(_configPath, _config);
+        }
+    }
+}

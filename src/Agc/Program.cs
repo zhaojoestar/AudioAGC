@@ -43,6 +43,21 @@ internal static class Program
             config.FirstRunCompleted = true;
             ConfigStore.Save(ConfigStore.DefaultPath, config);
         }
+        else
+        {
+            // 已完成首启的常驻运行：首启向导是唯一会调 engine.Start() 的地方，
+            // 此处必须显式启动引擎——否则第二次启动起程序只是空托盘、不处理音频。
+            try
+            {
+                engine.Start();
+            }
+            catch (Exception ex)
+            {
+                logger.Error("engine start failed: " + ex.Message);
+                MessageBox.Show("无法启动音频引擎：\n" + ex.Message, "AGC",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
 
         // 控制节拍：100ms（UI 线程 Timer：同时驱动 pipeline.Tick 与托盘状态刷新）
         var timer = new System.Windows.Forms.Timer { Interval = 100 };

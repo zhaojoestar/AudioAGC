@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using Agc.Dsp;
@@ -87,20 +88,49 @@ public sealed class AudioEngine : IDisposable
         _capture = new WasapiCapture(cable);
         _capture.DataAvailable += (s, e) => _converter.OnBytes(e.Buffer, e.BytesRecorded);
 
-        _renderer = new WasapiOut(render, AudioClientShareMode.Shared, true, 100);
-        _renderer.Init(new RingToMixProvider(_ring, render.AudioClient.MixFormat));
-        _renderer.Play();
+        _renderer = CreateWasapiOut(render, _ring, render.AudioClient.MixFormat);
+        try
+        {
+            _renderer.Init(new RingToMixProvider(_ring, render.AudioClient.MixFormat));
+            _renderer.Play();
+        }
+        catch (COMException ex) when (ex.HResult is (unchecked((int)0x8889000A)))
+        {
+            // AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED：某些虚拟设备（如 VB-Cable）在 eventSync=true
+            // 且缓冲区未对齐时抛错。NAudio 推荐的处理：取消、改回 non-event sync 重试。
+            _log.Warning("renderer buffer not aligned (0x8889000A); retrying with eventSync=false");
+            _renderer.Dispose();
+            _renderer = CreateWasapiOut(render, _ring, render.AudioClient.MixFormat, eventSync: false);
+            _renderer.Init(new RingToMixProvider(_ring, render.AudioClient.MixFormat));
+            _renderer.Play();
+        }
         _capture.StartRecording();
         _log.Info($"engine running: {cable.FriendlyName} → {render.FriendlyName} " +
                   $"({render.AudioClient.MixFormat.SampleRate} Hz)");
     }
 
+    private static WasapiOut CreateWasapiOut(MMDevice render, FrameRing ring, WaveFormat mix, bool eventSync = true)
+        => new(render, AudioClientShareMode.Shared, eventSync, 100);
+
     private MMDevice? ResolveRenderDevice()
     {
         if (!string.IsNullOrEmpty(_fixedOutputId))
-            return _devices.GetRenderDevices().FirstOrDefault(d => d.ID == _fixedOutputId);
-        return _devices.GetDefaultRenderDevice();
+        {
+            var fixedDev = _devices.GetRenderDevices().FirstOrDefault(d => d.ID == _fixedOutputId);
+            if (fixedDev != null && !IsCableRender(fixedDev)) return fixedDev;
+        }
+        // 默认跟随系统默认输出，但**绝不允许路由回虚拟卡**（否则采集-渲染回环：
+        // 播放器 → CABLE → 引擎 → CABLE → 播放器，声音死循环/静音）。
+        // 因此过滤 CABLE 端点：先看默认输出，若它恰是 CABLE（刚装驱动时常见），
+        // 回退到第一个真实（非 CABLE）渲染设备。
+        var def = _devices.GetDefaultRenderDevice();
+        if (def != null && !IsCableRender(def)) return def;
+        return _devices.GetRenderDevices().FirstOrDefault(d => !IsCableRender(d));
     }
+
+    private static bool IsCableRender(MMDevice d) =>
+        d.FriendlyName.Contains("CABLE", StringComparison.OrdinalIgnoreCase) ||
+        d.ID.Contains("vb-audio", StringComparison.OrdinalIgnoreCase);
 
     public void Dispose() => Stop();
 }
@@ -122,7 +152,7 @@ sealed class CaptureFormatConverter
         _ring = ring;
         _channels = src.Channels;
         _bytesPerSample = src.BitsPerSample / 8;
-        _isFloat = src.Encoding == WaveFormatEncoding.IeeeFloat;
+        _isFloat = AudioFormats.IsIeeeFloat(src);
     }
 
     public void OnBytes(byte[] buffer, int bytes)
@@ -227,7 +257,7 @@ sealed class RingToMixProvider : IWaveProvider
     {
         _ring = ring;
         _format = mix;
-        _isFloatOut = mix.Encoding == WaveFormatEncoding.IeeeFloat;
+        _isFloatOut = AudioFormats.IsIeeeFloat(mix);
         _mono = mix.Channels == 1;
         _sampleBytes = new byte[_isFloatOut ? 4 : 2];
     }
@@ -272,4 +302,15 @@ sealed class RingToMixProvider : IWaveProvider
     }
 
     private static short ToInt16(float s) => (short)(Math.Clamp(s, -1f, 1f) * 32767f);
+}
+
+/// Extensible 格式的 SubFormat GUID 00000003-0000-0010-8000-00AA00389B71 = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT。
+/// NAudio 的 WaveFormat.Encoding 对多数设备返回 Extensible 而非 IeeeFloat（即使实际是 float 数据），
+/// 仅按 Encoding 判定会把 float32 的位模式当作 int32 解释，导致响度测量下溢与渲染字节错位。
+static class AudioFormats
+{
+    public static bool IsIeeeFloat(WaveFormat fmt) =>
+        fmt.Encoding == WaveFormatEncoding.IeeeFloat ||
+        (fmt is WaveFormatExtensible ext &&
+         ext.SubFormat == new Guid("00000003-0000-0010-8000-00aa00389b71"));
 }

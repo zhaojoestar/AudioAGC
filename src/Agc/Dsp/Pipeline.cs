@@ -1,0 +1,94 @@
+namespace Agc.Dsp;
+
+public struct PipelineStats
+{
+    public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb;
+    public bool Enabled, AtPositiveClamp, IsSilent;
+}
+
+public sealed class Pipeline
+{
+    private readonly LoudnessMeter _meter;
+    private readonly GainController _controller;
+    private readonly GainSmoother _smoother;
+    private readonly PeakLimiter _limiter;
+    private readonly double _tickPeriod;
+
+    // 跨线程共享（音频线程写/读、控制线程写），一律用 Volatile 操作
+    private bool _enabled = true;
+    private double _targetDb;
+    private double _maxRateDbPerSec;
+    private double _elapsed;
+    private double _snapMomentary, _snapShort, _snapIntegrated, _snapGain;
+    private bool _snapClamp, _snapSilent;
+
+    public Pipeline(LoudnessMeter meter, GainController controller, GainSmoother smoother, PeakLimiter limiter)
+    {
+        _meter = meter; _controller = controller; _smoother = smoother; _limiter = limiter;
+        _tickPeriod = 0.1;
+    }
+
+    public bool Enabled
+    {
+        get => Volatile.Read(ref _enabled);
+        set
+        {
+            Volatile.Write(ref _enabled, value);
+            if (value) ResetAfterBypass();
+        }
+    }
+
+    // —— 音频回调线程 ——
+    public void Process(float[][] channels, int frameCount)
+    {
+        if (!Volatile.Read(ref _enabled))
+        {
+            _smoother.Reset();     // 旁路：完全直通
+            return;
+        }
+        _smoother.Apply(channels, frameCount, Volatile.Read(ref _targetDb), Volatile.Read(ref _maxRateDbPerSec));
+        _meter.Process(channels, frameCount);   // 闭环：测量点在增益之后
+        _limiter.Process(channels, frameCount); // 最后限幅
+        Volatile.Write(ref _snapGain, _smoother.CurrentGainDb);
+        Volatile.Write(ref _snapMomentary, _meter.MomentaryLUFS);
+        Volatile.Write(ref _snapShort, _meter.ShortTermLUFS);
+        Volatile.Write(ref _snapIntegrated, _meter.IntegratedLUFS);
+        Volatile.Write(ref _snapClamp, _controller.AtPositiveClamp);
+        Volatile.Write(ref _snapSilent, _meter.IsSilentBlock);
+    }
+
+    // —— 控制线程（每 100ms） ——
+    public void Tick()
+    {
+        if (!Volatile.Read(ref _enabled)) return;
+        _elapsed += _tickPeriod;
+        var (target, rate) = _controller.Update(
+            _meter.MomentaryLUFS, _meter.ShortTermLUFS, _meter.IntegratedLUFS, _elapsed);
+        if (_controller.ConsumeSilenceReset())
+        {
+            _meter.ResetIntegrated();
+        }
+        Volatile.Write(ref _targetDb, target);
+        Volatile.Write(ref _maxRateDbPerSec, rate);
+    }
+
+    public void SetTargetLufs(double lufs) => _controller.SetTargetLufs(lufs);
+
+    public PipelineStats Snapshot() => new()
+    {
+        MomentaryLufs = Volatile.Read(ref _snapMomentary),
+        ShortTermLufs = Volatile.Read(ref _snapShort),
+        IntegratedLufs = Volatile.Read(ref _snapIntegrated),
+        GainDb = Volatile.Read(ref _snapGain),
+        Enabled = Volatile.Read(ref _enabled),
+        AtPositiveClamp = Volatile.Read(ref _snapClamp),
+        IsSilent = Volatile.Read(ref _snapSilent)
+    };
+
+    public void ResetAfterBypass()
+    {
+        _smoother.Reset();
+        _controller.Reset();
+        _meter.ResetIntegrated();
+    }
+}

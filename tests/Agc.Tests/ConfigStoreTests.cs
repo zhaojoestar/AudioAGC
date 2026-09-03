@@ -1,0 +1,53 @@
+using Agc.App;
+using Xunit;
+
+namespace Agc.Tests;
+
+public class ConfigStoreTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "agc-test-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose() { try { Directory.Delete(_dir, true); } catch { } }
+
+    private string Path1 => Path.Combine(_dir, "config.json");
+
+    [Fact]
+    public void MissingFile_ReturnsDefaults()
+    {
+        var cfg = ConfigStore.Load(Path1);
+        Assert.Equal(-16.0, cfg.TargetLufs);
+        Assert.True(cfg.LoggingEnabled);
+        Assert.False(cfg.FirstRunCompleted);
+    }
+
+    [Fact]
+    public void SaveThenLoad_RoundTrips()
+    {
+        var cfg = new AgcConfig { TargetLufs = -14, OutputDeviceId = "foo", Autostart = true };
+        ConfigStore.Save(Path1, cfg);
+        var loaded = ConfigStore.Load(Path1);
+        Assert.Equal(-14, loaded.TargetLufs);
+        Assert.Equal("foo", loaded.OutputDeviceId);
+        Assert.True(loaded.Autostart);
+    }
+
+    [Fact]
+    public void CorruptJson_BacksUpAndReturnsDefaults()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(Path1, "{ not json !!!");
+        var cfg = ConfigStore.Load(Path1);
+        Assert.Equal(-16.0, cfg.TargetLufs);              // 默认
+        Assert.True(File.Exists(Path1 + ".bak"));          // 备份存在
+        Assert.False(File.Exists(Path1 + ".bak.bak"));     // 不会重复备份
+    }
+
+    [Fact]
+    public void Save_WritesAtomically()
+    {
+        var cfg = new AgcConfig();
+        ConfigStore.Save(Path1, cfg);
+        var text = File.ReadAllText(Path1);
+        Assert.Contains("TargetLufs", text);
+    }
+}

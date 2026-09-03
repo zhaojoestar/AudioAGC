@@ -2890,3 +2890,22 @@ git commit -m "docs: user guide and acceptance checklist"
 - 提交历史：`28a0bf0`(Task1) → `dd732ff`(Task2) → `3633cf4`(Task3) → `50adef6`(Task4) → `99325a4`(Task5) → `7a09d5a`(Task6) → `00b4c5c`(Task7) → `3ff5356`(Task8) → `838b438`(Task9) → `5123a65`(Task10) → `48ce642`(Task11) → `73ebac1`(Task12) → `4332350`(Task13)。
 - Task 2-4 的提交是在全部 42 测试转绿后补交（原因 A1-A7 计划断言错误阻塞）。
 - **待人工验收（spec §6.2，Task 13 已列出）**：安装 VB-Cable 后的 8 项真机听感验收——本机未安装该驱动（已验证设备枚举），必须由用户执行。
+
+### D. 真机冒烟修正（2026-09-03，VB-Cable 安装后诊断）
+
+真机验证暴露 3 个实现缺陷（已修，`cde1df3`）：
+
+| # | 缺陷 | 现象 | 修复 |
+|---|---|---|---|
+| D1 | `ResolveRenderDevice()` 跟随系统默认输出，而默认输出是 CABLE Input（装完 VB-Cable 后系统默认是虚拟卡的常见状态）→ 引擎把处理后音频**送回虚拟卡输入端形成闭环** | 渲染到 CABLE 时 `0x8889000A`；即使成功也会静音循环 | **过滤 CABLE 端点，强制路由真实设备**（默认输出若非 CABLE 则用它，否则取第一个非 CABLE 渲染端） |
+| D2 | `WasapiOut(...eventSync=true)` 对 CABLE 渲染抛 `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED (0x8889000A)`——NAudio 不处理该错误（无 `GetBufferSizeAlignment` 封装） | 引擎 `_renderer.Init` 抛 COMException | 初始 `eventSync: true`；捕获 `0x8889000A` 后 dispose 并以 `eventSync: false` 重试一次（CABLE 端点已被 D1 过滤，此重试是防御性兜底） |
+| D3 | **`IsIeeeFloat` 判定错误**：`WaveFormat.Encoding == IeeeFloat` 对大多数声卡返回 `Extensible`（即使 SubFormat GUID 是 IEEE_FLOAT）→ `CaptureFormatConverter` 把 float32 位模式当 int32 解释（0.35f=0x3EB33333≈1.05e9 当 int/2³¹≈0.49），响度测量下溢漂移（-793 LUFS）且渲染字节错位静音 | diag 日志 `momentary=-793`、Realtek 峰值 0 | `AudioFormats.IsIeeeFloat()`：编码==IeeeFloat **或** `WaveFormatExtensible.SubFormat == 00000003-0000-0010-8000-00AA00389B71`。采集/渲染两侧统一使用 |
+
+另有两个架构性修复（`cde1df3`）：
+- `Program.Main`：首启后的启动路径也调用 `engine.Start()`（原仅首启向导内调用 → 二次启动只是空托盘）
+- `ResolveRenderDevice` 固定设备也要拒绝 CABLE
+
+**验证记录**（全部经真实组件探针，非单元测试）：
+- 裸 `WasapiOut` 直渲染 CABLE Input：eventSync=false 仍失败；`AudioClient.Initialize`（无 event flag，latency=100ms）**成功**——CABLE 端点最终被 D1 过滤，生产路径永不触达
+- 真实组件端到端（beep 经 SoundPlayer→系统→CABLE→AGC→Realtek）：**Realtek 峰值 0.4731 ✓**，增益以 0.3 dB/s 爬升（-1.06→-1.35 dB/8s，与慢层精确吻合），测量值 -9.1 LUFS 合理（1kHz K 加权 +0.7dB 双通道），播放结束 momentary 正确转 -∞/NaN
+- SoundPlayer（winmm）在 Sound Mapper 注册表为空时路由不可靠（假阴性：无声但 CABLE/Realtek 均无信号）——**最终验收请用真实播放器（浏览器视频/本地播放器），不要用 SoundPlayer**

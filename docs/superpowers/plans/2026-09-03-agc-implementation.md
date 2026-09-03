@@ -2857,3 +2857,36 @@ git commit -m "docs: user guide and acceptance checklist"
 - §7 发布 → Task 13（publish 命令）
 
 **已知牺牲项（向后兼容 spec）**：非 48kHz 的 VB-Cable 配置在本计划首个版本直接拒绝启动并引导（spec §5 也提供了引导选项）；限幅器 look-ahead 引入 10ms 输出延迟（spec 接受）。
+
+## 执行修正记录（2026-09-03 workflow 执行后）
+
+### A. 计划测试断言修正（7 处，全部经独立数值验证为"断言与数学/物理冲突"，非实现错误）
+
+| # | 测试 | 修正 |
+|---|---|---|
+| A1 | `KWeightingTests.Dc_IsStronglyAttenuated` | 原断言全窗 RMS < -40 dB。RLB 双极点在 z=0.99502，DC 阶跃的启动瞬态（~4ms）占整窗能量，全窗 RMS ≈ -29.6 dB；稳态后半窗 RMS ≈ -252 dB。改为**只测后半窗** `RmsDb(output, Fs/2) < -100` |
+| A2 | `KWeightingTests.LowFrequency_IsReduced_RelativeToOneKHz` | 原断言 100Hz 比 1kHz 低 >3 dB。标准 48kHz 系数真实曲线：100Hz=-1.13 dB、1kHz=+0.70 dB，差值仅 1.83 dB（RLB 拐点 38-55 Hz）。改为阈值 **>1 dB** |
+| A3 | `LoudnessMeterTests.IntegratedRespectsAbsoluteGate` | 断言区间 (-24.5,-22.9) 为单声道期望值，但测试经 `Stereo()` 给两路同音 → z=2·(A²/2)=0.01 → **-20.691 LUFS**。区间改为 (-21.5,-19.9) |
+| A4 | `LoudnessMeterTests.ShortTerm_IsThreeSecondAverageOfBlocks` | 同上立体声 -20.691 问题，区间改为 (-21.5,-19.9) |
+| A5 | `GainSmootherTests.HigherRate_MovesFaster` | 缓冲区 `new float[Fs]`(48000) 但 `Apply(ch, Fs*2)`(96000) → IndexOutOfRange。缓冲区改为 `new float[Fs*2]` |
+| A6 | `GainSmootherTests.PerSampleStep_IsSmallNoClickWorthy` | 1kHz/0.5 正弦固有的相邻样本差 0.0653 > 断言阈值 0.01——断言测的是**信号自身斜率**而非增益突变。改为 **100Hz/0.01** 音（固有差 0.00013） |
+| A7 | `GainSmootherTests.GainUnity_LeavesSignalUntouched_WithinTolerance` | 2s 缓冲(96000) 但 `Apply(ch, Fs*3)`(144000) → 越界。输入改为 3s |
+
+### B. 计划代码块编译缺陷修正（agent 执行时发现并最小修正，均已在代码中注释说明）
+
+| # | 位置 | 修正 |
+|---|---|---|
+| B1 | Task 5 PeakLimiter | 计划内 `_maxReduction` 未声明（字段为 `_maxReductionDb`）→ 修正赋值 |
+| B2 | Task 6 GainController | 同一方法体内两处声明 `target`（CS0136）→ 预热分支改名 `preheatTarget`（互斥早退路径，语义不变）；`_clampSeconds >= 300` 因浮点误差 299.9999…永远不等 → 加 `+1e-6` 容差 |
+| B3 | Task 9 DeviceManager | 缺 `using NAudio.CoreAudioApi.Interfaces;`（`IMMNotificationClient` 所在命名空间，经 NAudio 2.2.1 文档核实）→ 补上 |
+| B4 | Task 10 AudioEngine | `file sealed class`（文件局部类型）被非 file 的 `AudioEngine` 私有字段引用 → CS9051 → 改为 `sealed class`（内部类型） |
+| B5 | Task 12 SettingsWindow | 构造参数 `DeviceManager devices` 与局部变量 `var devices = ...` 冲突（CS0136/CS0841）→ 局部改名为 `renderDevices` |
+| B6 | Task 1 脚手架 | `Agc.csproj` OutputType=Exe 但 Task 1 无入口点 → CS5001 → 先放占位 `Program.cs`（Task 11 正式替换）；`.NET SDK 10` 的 `dotnet new sln` 默认 .slnx → 用 `-f sln` 重建 AGC.sln；补充 .gitignore |
+| B7 | Task 11/12 顺序 | `TrayApp` 引用 `SettingsWindow`（Task 12 交付），两任务互相编译依赖——先完成 Task 12 文件后 Task 11 的构建断言方可满足。执行时 Task 11 先失败正确报告，Task 12 落地后全绿 |
+
+### C. 执行结果汇总
+
+- 13 个任务全部有对应代码文件；**42/42 测试通过**，`dotnet build` 0 错误 0 警告。
+- 提交历史：`28a0bf0`(Task1) → `dd732ff`(Task2) → `3633cf4`(Task3) → `50adef6`(Task4) → `99325a4`(Task5) → `7a09d5a`(Task6) → `00b4c5c`(Task7) → `3ff5356`(Task8) → `838b438`(Task9) → `5123a65`(Task10) → `48ce642`(Task11) → `73ebac1`(Task12) → `4332350`(Task13)。
+- Task 2-4 的提交是在全部 42 测试转绿后补交（原因 A1-A7 计划断言错误阻塞）。
+- **待人工验收（spec §6.2，Task 13 已列出）**：安装 VB-Cable 后的 8 项真机听感验收——本机未安装该驱动（已验证设备枚举），必须由用户执行。

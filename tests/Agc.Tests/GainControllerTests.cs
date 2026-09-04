@@ -101,6 +101,65 @@ public class GainControllerTests
     }
 
     [Fact]
+    public void ClosedLoop_ConvergesGainToTargetMinusInput()
+    {
+        // 真实闭环：输入短时 -8 LUFS，输出=输入+增益，控制器测量的是输出。
+        // 目标增益必须 = 当前增益 + 误差(target−输出)，稳态收敛到 target−input=−8；
+        // 若把误差直接当目标增益（漏加当前），稳态停在半修正 −4，输出比目标高 4 LU。
+        var c = New();
+        const double input = -8.0;
+        double gain = 0;
+        for (int t = 0; t < 500; t++)          // 50s（跳过预热期，elapsed 从 60s 起）
+        {
+            double output = input + gain;
+            var (target, _) = c.Update(output, output, output, 60 + (t + 1) * 0.1);
+            // 模拟 GainSmoother：20 dB/s 限幅追 target（每 tick 0.1s → 最多 2 dB）
+            gain = Math.Max(-15, Math.Min(15, gain + Math.Clamp(target - gain, -2, 2)));
+        }
+        Assert.InRange(gain, -8.4, -7.6);      // 修复前：-4
+    }
+
+    [Fact]
+    public void ContentDynamic10Lu_IsNotZoomedByController()
+    {
+        // 内容固有 10 LU 动态（2s 响 -8 / 3s 静 -18 交替）不应被闭环放大成"忽大忽小"：
+        // 目标 -24.4（对应系统音量 20%）；非对称速率（压 20/放 1）下额外摆动 ≤ 3 LU。
+        var c = new GainController(new GainControllerOptions { TargetLufs = -24.4 });
+        double gain = 0;
+        var win = new double[30]; int wi = 0;
+        double minOut = 1e9, maxOut = -1e9;
+        for (int t = 0; t < 1200; t++)
+        {
+            double input = (t / 20) % 2 == 0 ? -8.0 : -18.0;    // 2s/3s 交替
+            double output = input + gain;
+            win[wi % win.Length] = output; wi++;
+            double st = win.Sum() / win.Length;                  // 短时 ≈ 3s 滑窗
+            var (target, rate) = c.Update(st, st, -20.0, 60 + (t + 1) * 0.1);
+            gain = Math.Max(-15, Math.Min(15, gain + Math.Clamp(target - gain, -rate * 0.1, rate * 0.1)));
+            if (t >= 600)
+            {
+                if (output < minOut) minOut = output;
+                if (output > maxOut) maxOut = output;
+            }
+        }
+        double extra = (maxOut - minOut) - 10.0;   // 内容固有 10 LU
+        Assert.True(extra <= 3.0, $"extra swing should be ≤3 LU (content not zoomed), got {extra:F1} (swing {maxOut - minOut:F1})");
+    }
+
+    [Fact]
+    public void MidLayer_ReleaseRate_IsSlowerThanAttack()
+    {
+        var c = New();
+        c.Update(-16, -16, -16, 60);
+        // 需要压（diff<0）→ 20 dB/s
+        var (_, rAttack) = c.Update(-10.5, -10.5, -16, 60.1);
+        Assert.Equal(20.0, rAttack, 3);
+        // 需要放（diff>0）→ MidReleaseRateDbPerSec（默认 1）
+        var (_, rRelease) = c.Update(-19.5, -19.5, -16, 60.2);
+        Assert.Equal(1.0, rRelease, 3);
+    }
+
+    [Fact]
     public void PositiveClamp_SaturatesFlagsAfterFiveMinutes()
     {
         var c = New();

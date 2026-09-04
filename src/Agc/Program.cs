@@ -33,9 +33,13 @@ internal static class Program
         var pipeline = new Pipeline(meter, controller, smoother, limiter);
 
         var logger = config.LoggingEnabled ? log : (IAgcLogger)new NullLogger();
+        // 目标响度跟随系统音量（任务栏/音量键）：启动时推当前音量 → 目标响度与静音
+        var volumeBinding = new SystemVolumeBinding(devices, pipeline, logger, config.TargetLufs);
+        volumeBinding.Start();
+
         var engine = new AudioEngine(devices, pipeline, logger);
 
-        var tray = new TrayApp(config, ConfigStore.DefaultPath, devices, pipeline, engine, logger);
+        var tray = new TrayApp(config, ConfigStore.DefaultPath, devices, pipeline, engine, volumeBinding, logger);
 
         if (!config.FirstRunCompleted)
         {

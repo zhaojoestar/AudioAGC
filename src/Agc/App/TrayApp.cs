@@ -11,6 +11,7 @@ public sealed class TrayApp : ApplicationContext
     private readonly DeviceManager _devices;
     private readonly Pipeline _pipeline;
     private readonly AudioEngine _engine;
+    private readonly SystemVolumeBinding _volumeBinding;
     private readonly IAgcLogger _log;
 
     private readonly NotifyIcon _icon;
@@ -18,10 +19,10 @@ public sealed class TrayApp : ApplicationContext
     private bool _lowVolumeNotified;
 
     public TrayApp(AgcConfig config, string configPath, DeviceManager devices,
-        Pipeline pipeline, AudioEngine engine, IAgcLogger log)
+        Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, IAgcLogger log)
     {
         _config = config; _configPath = configPath; _devices = devices;
-        _pipeline = pipeline; _engine = engine; _log = log;
+        _pipeline = pipeline; _engine = engine; _volumeBinding = volumeBinding; _log = log;
 
         _icon = new NotifyIcon
         {
@@ -55,7 +56,7 @@ public sealed class TrayApp : ApplicationContext
     {
         if (_settingsWindow == null || _settingsWindow.IsDisposed)
         {
-            _settingsWindow = new SettingsWindow(_config, _configPath, _devices, _pipeline, _engine, this);
+            _settingsWindow = new SettingsWindow(_config, _configPath, _devices, _pipeline, _engine, _volumeBinding, this);
             _settingsWindow.Show();
         }
         else { _settingsWindow.BringToFront(); }

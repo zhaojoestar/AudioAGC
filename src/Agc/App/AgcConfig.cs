@@ -3,6 +3,7 @@ namespace Agc.App;
 public sealed class AgcConfig
 {
     public double TargetLufs { get; set; } = -16;
+    public bool Muted { get; set; } = false;
     public string OutputDeviceId { get; set; } = "";
     public bool Autostart { get; set; } = false;
     public bool LowVolumeNotify { get; set; } = true;

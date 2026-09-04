@@ -3,7 +3,7 @@ namespace Agc.Dsp;
 public struct PipelineStats
 {
     public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb;
-    public bool Enabled, AtPositiveClamp, IsSilent;
+    public bool Enabled, AtPositiveClamp, IsSilent, Muted;
 }
 
 public sealed class Pipeline
@@ -16,6 +16,7 @@ public sealed class Pipeline
 
     // 跨线程共享（音频线程写/读、控制线程写），一律用 Volatile 操作
     private bool _enabled = true;
+    private bool _muted;
     private double _targetDb;
     private double _maxRateDbPerSec;
     private double _elapsed;
@@ -41,6 +42,13 @@ public sealed class Pipeline
     // —— 音频回调线程 ——
     public void Process(float[][] channels, int frameCount)
     {
+        if (Volatile.Read(ref _muted))
+        {
+            // 静音：输出全零（仍写环 → 渲染端拿到静音），不测响度、不动增益
+            for (int c = 0; c < channels.Length; c++)
+                Array.Clear(channels[c], 0, frameCount);
+            return;
+        }
         if (!Volatile.Read(ref _enabled))
         {
             _smoother.Reset();     // 旁路：完全直通
@@ -74,6 +82,14 @@ public sealed class Pipeline
 
     public void SetTargetLufs(double lufs) => _controller.SetTargetLufs(lufs);
 
+    /// 静音：输出全零（0% 目标）；恢复时从零增益+干净集成窗重新起步，避免爆音/旧基准拖尾
+    public void SetMute(bool m)
+    {
+        bool was = Volatile.Read(ref _muted);
+        Volatile.Write(ref _muted, m);
+        if (was && !m) ResetAfterBypass();
+    }
+
     public PipelineStats Snapshot() => new()
     {
         MomentaryLufs = Volatile.Read(ref _snapMomentary),
@@ -82,7 +98,8 @@ public sealed class Pipeline
         GainDb = Volatile.Read(ref _snapGain),
         Enabled = Volatile.Read(ref _enabled),
         AtPositiveClamp = Volatile.Read(ref _snapClamp),
-        IsSilent = Volatile.Read(ref _snapSilent)
+        IsSilent = Volatile.Read(ref _snapSilent),
+        Muted = Volatile.Read(ref _muted)
     };
 
     public void ResetAfterBypass()

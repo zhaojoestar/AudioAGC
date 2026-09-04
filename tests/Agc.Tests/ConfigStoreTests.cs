@@ -23,12 +23,22 @@ public class ConfigStoreTests : IDisposable
     [Fact]
     public void SaveThenLoad_RoundTrips()
     {
-        var cfg = new AgcConfig { TargetLufs = -14, OutputDeviceId = "foo", Autostart = true };
+        var cfg = new AgcConfig { TargetLufs = -14, OutputDeviceId = "foo", Autostart = true, Muted = true };
         ConfigStore.Save(Path1, cfg);
         var loaded = ConfigStore.Load(Path1);
         Assert.Equal(-14, loaded.TargetLufs);
         Assert.Equal("foo", loaded.OutputDeviceId);
         Assert.True(loaded.Autostart);
+        Assert.True(loaded.Muted);
+    }
+
+    [Fact]
+    public void OldConfig_WithoutMutedField_DefaultsFalse()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(Path1, "{\"TargetLufs\": -16, \"Autostart\": false }");
+        var cfg = ConfigStore.Load(Path1);
+        Assert.False(cfg.Muted);
     }
 
     [Fact]

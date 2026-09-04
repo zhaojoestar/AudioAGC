@@ -65,4 +65,44 @@ public class PipelineTests
         var snap = pipe.Snapshot();
         Assert.False(snap.Enabled == false);
     }
+
+    [Fact]
+    public void Muted_OutputsSilence()
+    {
+        var pipe = New();
+        pipe.SetMute(true);
+        var input = TestAudio.Sine(1000, Fs, 0.5, 1.0);
+        var left = (float[])input.Clone();
+        var right = (float[])input.Clone();
+        pipe.Process(new[] { left, right }, input.Length);
+        Assert.Equal(0f, left[1234], 5);
+        Assert.Equal(0f, right[1234], 5);
+    }
+
+    [Fact]
+    public void Unmute_ResumesProcessing()
+    {
+        var pipe = New();
+        pipe.SetMute(true);
+        var input = TestAudio.Sine(1000, Fs, 0.5, 1.0);
+        var l1 = (float[])input.Clone(); var r1 = (float[])input.Clone();
+        pipe.Process(new[] { l1, r1 }, input.Length);
+        Assert.Equal(0f, l1[1234], 5);
+
+        pipe.SetMute(false);
+        pipe.Tick();                                  // 未静音后第一个 tick（增益从 0 起步）
+        var l2 = (float[])input.Clone(); var r2 = (float[])input.Clone();
+        pipe.Process(new[] { l2, r2 }, input.Length);
+        Assert.True(Math.Abs(l2[1234]) > 0.05, "未静音后应恢复处理（样本非零）");
+    }
+
+    [Fact]
+    public void Snapshot_ReportsMutedState()
+    {
+        var pipe = New();
+        pipe.SetMute(true);
+        Assert.True(pipe.Snapshot().Muted);
+        pipe.SetMute(false);
+        Assert.False(pipe.Snapshot().Muted);
+    }
 }

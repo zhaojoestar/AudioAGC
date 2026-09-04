@@ -12,10 +12,10 @@ public sealed class SettingsWindow : Form
     private readonly Pipeline _pipeline;
     private readonly AudioEngine _engine;
     private readonly TrayApp _tray;
+    private readonly SystemVolumeBinding _volumeBinding;
     private readonly System.Windows.Forms.Timer _uiTimer;
 
-    private TrackBar _targetSlider = null!;
-    private Label _targetLabel = null!;
+    private Label _volumeLabel = null!;
     private Label _statusLabel = null!;
     private ComboBox _deviceCombo = null!;
     private CheckBox _autostartCheck = null!;
@@ -25,10 +25,10 @@ public sealed class SettingsWindow : Form
     private Button _saveBtn = null!;
 
     public SettingsWindow(AgcConfig config, string configPath, DeviceManager devices,
-        Pipeline pipeline, AudioEngine engine, TrayApp tray)
+        Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, TrayApp tray)
     {
         _config = config; _configPath = configPath; _devices = devices;
-        _pipeline = pipeline; _engine = engine; _tray = tray;
+        _pipeline = pipeline; _engine = engine; _volumeBinding = volumeBinding; _tray = tray;
 
         Text = "AGC 设置";
         ClientSize = new Size(420, 380);
@@ -39,13 +39,10 @@ public sealed class SettingsWindow : Form
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16), FlowDirection = FlowDirection.TopDown };
         Controls.Add(layout);
 
-        // 目标响度
-        layout.Controls.Add(new Label { Text = "目标响度（LUFS）" });
-        _targetSlider = new TrackBar { Minimum = -30, Maximum = -8, TickFrequency = 2, Width = 360, Value = (int)Math.Clamp(_config.TargetLufs, -30, -8), MinimumSize = new Size(0, 40) };
-        _targetSlider.Scroll += (_, _) => _targetLabel.Text = _targetSlider.Value + " LUFS";
-        layout.Controls.Add(_targetSlider);
-        _targetLabel = new Label { Text = _targetSlider.Value + " LUFS", AutoSize = true };
-        layout.Controls.Add(_targetLabel);
+        // 目标响度：跟随系统音量（任务栏/音量键调节）
+        layout.Controls.Add(new Label { Text = "目标响度" });
+        _volumeLabel = new Label { Text = FormatVolume(), AutoSize = true, ForeColor = SystemColors.GrayText };
+        layout.Controls.Add(_volumeLabel);
 
         // 实时状态
         _statusLabel = new Label { AutoSize = true, Text = "状态：等待启动..." };
@@ -100,26 +97,41 @@ public sealed class SettingsWindow : Form
 
     private void RefreshStatus()
     {
+        _volumeLabel.Text = FormatVolume();
         var snap = _pipeline.Snapshot();
+        if (snap.Muted)
+        {
+            _statusLabel.Text = "状态：已静音（目标响度 0%，输出无声）";
+            return;
+        }
         string state = snap.Enabled ? "自动" : "已暂停";
+        string clampHint = snap.AtPositiveClamp
+            ? "\n提示：已达增益上限 +15 dB，建议调高系统音量。" : "";
         _statusLabel.Text =
             $"状态：{state}    响度：{FormatLufs(snap.MomentaryLufs)} LUFS（短时 {FormatLufs(snap.ShortTermLufs)}）" +
-            $"\n增益：{snap.GainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS";
+            $"\n增益：{snap.GainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + clampHint;
+    }
+
+    private string FormatVolume()
+    {
+        int p = _volumeBinding.CurrentPercent;
+        string head = p < 0
+            ? "无音量端点信息，按配置值"
+            : $"当前 {p}% = {TargetLoudnessMapper.ToLufs(p):F0} LUFS";
+        if (_volumeBinding.CurrentMuted) head += "（已静音）";
+        return $"跟随系统音量 · {head}";
     }
 
     private static string FormatLufs(double v) => double.IsFinite(v) ? v.ToString("F1") : "—";
 
     private void Save()
     {
-        _config.TargetLufs = _targetSlider.Value;
         _config.OutputDeviceId = (_deviceCombo.SelectedItem as NAudio.CoreAudioApi.MMDevice)?.ID ?? "";
         _config.Autostart = _autostartCheck.Checked;
         _config.LowVolumeNotify = _lowNotifyCheck.Checked;
         _config.LoggingEnabled = _logCheck.Checked;
         ConfigStore.Save(_configPath, _config);
         Autostart.Apply(_config.Autostart);
-        // 目标响度实时生效
-        _pipeline.SetTargetLufs(_config.TargetLufs);
         MessageBox.Show("已保存", "AGC");
     }
 

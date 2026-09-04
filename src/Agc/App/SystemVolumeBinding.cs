@@ -6,16 +6,28 @@ namespace Agc.App;
 /// 监听系统默认播放设备（VB-Cable）端点音量 → 映射为 AGC 目标响度（0-100% 分段线性）与静音。
 /// 以 500ms 轮询读取（VB-Cable 端点的音量变更通知不可靠；轮询同时覆盖任务栏滑块、键盘音量键、程序内调节），
 /// 设备变更时自动重绑定。映射为纯函数（MapState），轮询/COM 接线由实机验证。
+///
+/// COM 生命周期注意（实机根因，2026-09-04）：NAudio 的 MMDevice 缓存其构造的 AudioEndpointVolume，
+/// 而 MMDevice 终结器（~MMDevice → Dispose → Marshal.ReleaseComObject）会在 GC 时释放仍被读取的接口引用；
+/// 该 COM 对象身份的 RCW 随之被"分离"，此后所有读取（包括重新 Activate 出的"新"端点，因为 CLR 按对象身份
+/// 复用了已分离的 RCW）都抛 InvalidComObjectException——旧代码 Reload/Reacquire 里 "Dispose 旧端点再重取"
+/// 正是手动触发这一毒化。因此本类：① _device 与 _endpoint 同存活（保留创建端点的 MMDevice，防止其终结器在
+/// 运行期释放共享接口）；② 重绑时旧对进 _retired 保活，运行期绝不 Dispose，进程退出统一清理；
+/// ③ 每次重绑定使用全新 MMDeviceEnumerator，避开共享枚举器上可能陈旧的对象。
 public sealed class SystemVolumeBinding : IDisposable
 {
     private const int PollMs = 500;
+    private const int RebindMs = 2000;    // 重绑节流：失败时最多每 2s 重试一次
+    private const int RetiredCap = 16;    // 旧对保活上限（设备变更极少发生，仅防御极端循环）
 
     private readonly DeviceManager _devices;
     private readonly Pipeline _pipeline;
     private readonly IAgcLogger _log;
     private readonly double _fallbackLufs;
     private readonly object _lock = new();
+    private MMDevice? _device;            // 创建 _endpoint 的源对象，必须同存活（见类注释 ①）
     private AudioEndpointVolume? _endpoint;
+    private readonly List<MMDevice> _retired = new();
     private bool _running;
     private System.Threading.Timer? _poll;
     private volatile int _currentPercent = -1;
@@ -24,6 +36,7 @@ public sealed class SystemVolumeBinding : IDisposable
     private bool _lastPushedMute;
     private bool _hasGoodState;
     private long _lastWarnTicks;
+    private long _lastRebindTicks;
 
     public SystemVolumeBinding(DeviceManager devices, Pipeline pipeline, IAgcLogger log, double fallbackLufs)
     {
@@ -50,31 +63,46 @@ public sealed class SystemVolumeBinding : IDisposable
     public void Start()
     {
         _running = true;
-        Reload();
+        TryRebind(force: true);
         _poll = new System.Threading.Timer(_ => Push(), null, PollMs, PollMs);
     }
 
+    /// 重绑：全新枚举器取默认设备 → 保活旧对、换新对。绝不在运行期 Dispose 旧端点（见类注释）。
     private void Reload()
     {
-        AudioEndpointVolume? endpoint = null;
         string deviceName = "";
-        lock (_lock)
+        MMDevice? nextDevice = null;
+        AudioEndpointVolume? nextEndpoint = null;
+        var enumerator = new MMDeviceEnumerator();
+        try
         {
-            try { _endpoint?.Dispose(); } catch { }
-            try
+            var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            deviceName = dev?.FriendlyName ?? "<none>";
+            if (dev != null)
             {
-                var dev = _devices.GetDefaultRenderDevice();
-                deviceName = dev?.FriendlyName ?? "<none>";
-                endpoint = dev?.AudioEndpointVolume;
-                _endpoint = endpoint;
-            }
-            catch
-            {
-                _endpoint = null;
-                endpoint = null;   // COM 在无音量端点/设备消失时会抛异常：回退配置值
+                nextDevice = dev;
+                nextEndpoint = dev.AudioEndpointVolume;   // COM 在无音量端点/设备消失时抛异常
             }
         }
-        _log.Info($"volume binding: listening on '{deviceName}', hasEndpoint={endpoint != null}");
+        catch
+        {
+            // 保留当前状态，下个节流窗口再试
+        }
+        finally
+        {
+            enumerator.Dispose();   // 设备对象为独立引用，释放枚举器不影响其有效性
+        }
+
+        lock (_lock)
+        {
+            if (nextEndpoint != null && nextDevice != null)
+            {
+                if (_endpoint != null) Retire(_device!);
+                _device = nextDevice;
+                _endpoint = nextEndpoint;
+            }
+        }
+        _log.Info($"volume binding: listening on '{deviceName}', hasEndpoint={nextEndpoint != null}");
         Push();
     }
 
@@ -85,7 +113,14 @@ public sealed class SystemVolumeBinding : IDisposable
         bool failed = false;
         lock (_lock)
         {
-            if (_endpoint == null) { percent = double.NaN; systemMuted = false; failed = true; }
+            if (_endpoint == null)
+            {
+                // 尚无可用端点（启动即无设备/从未重绑成功）：节流重试
+                TryRebind();
+                percent = double.NaN;
+                systemMuted = false;
+                failed = true;
+            }
             else
             {
                 try
@@ -99,7 +134,7 @@ public sealed class SystemVolumeBinding : IDisposable
                 {
                     failed = true;
                     if (_endpoint != null) LogFailure(ex);
-                    Reacquire();
+                    TryRebind();
                     percent = double.NaN;
                     systemMuted = false;
                 }
@@ -108,8 +143,8 @@ public sealed class SystemVolumeBinding : IDisposable
 
         if (failed)
         {
-            // VB-Cable 端点会周期性短暂失效（~0.5s）。失败时保持上次目标不动，
-            // 避免目标在回退值间来回跳（响度抽 Pump）；从未获得过好值时才用配置兜底。
+            // 读取瞬时失败/无端点：保持上次目标不动，避免目标在回退值间来回跳（响度抽 Pump）；
+            // 从未获得过好值时才用配置兜底。
             if (!_hasGoodState)
             {
                 var fb = MapState(double.NaN, false, _fallbackLufs);
@@ -136,7 +171,16 @@ public sealed class SystemVolumeBinding : IDisposable
         _currentMuted = mute;
     }
 
-    /// 失败日志节流（VB-Cable 每 ~5s 失效一次，不刷屏；只记第一声与恢复）
+    /// 节流重绑；force 用于启动即拉取。
+    private void TryRebind(bool force = false)
+    {
+        long now = Environment.TickCount64;
+        if (!force && now - _lastRebindTicks < RebindMs) return;
+        _lastRebindTicks = now;
+        Reload();
+    }
+
+    /// 失败日志节流（避免频繁重绑失败时刷屏；只记第一声）
     private void LogFailure(Exception ex)
     {
         long now = Environment.TickCount64;
@@ -147,17 +191,12 @@ public sealed class SystemVolumeBinding : IDisposable
         }
     }
 
-    /// 丢弃当前端点对象并从默认设备重新获取（Push 已在 _lock 内调用，Monitor 可重入）
-    private void Reacquire()
+    /// 旧绑定对保活：运行期绝不 Release（其销毁会经 MMDevice 终结器释放共享接口，毒化后续读取）。
+    /// 超出上限（极端循环）才放行最旧一对——当前端点仍引用同一 COM 对象，计数不会走空。
+    private void Retire(MMDevice old)
     {
-        try { _endpoint?.Dispose(); } catch { }
-        _endpoint = null;
-        try
-        {
-            var dev = _devices.GetDefaultRenderDevice();
-            _endpoint = dev?.AudioEndpointVolume;
-        }
-        catch { _endpoint = null; }
+        _retired.Add(old);
+        if (_retired.Count > RetiredCap) _retired.RemoveAt(0);
     }
 
     public void Dispose()
@@ -166,7 +205,12 @@ public sealed class SystemVolumeBinding : IDisposable
         _poll?.Dispose();
         lock (_lock)
         {
-            try { _endpoint?.Dispose(); } catch { }
+            // 进程退出统一清理。MMDevice.Dispose 会释放其缓存的 AudioEndpointVolume（即 _endpoint），
+            // 因此只需释放 _device，避免对同一接口重复 Release。
+            try { _device?.Dispose(); } catch { }
+            foreach (var d in _retired) { try { d.Dispose(); } catch { } }
+            _retired.Clear();
+            _device = null;
             _endpoint = null;
         }
     }

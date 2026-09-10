@@ -1,7 +1,7 @@
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 
-namespace Agc.App;
+namespace Agc.Audio;
 
 public sealed class DeviceManager : IDisposable
 {

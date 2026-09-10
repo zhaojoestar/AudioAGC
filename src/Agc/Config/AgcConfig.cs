@@ -1,4 +1,4 @@
-namespace Agc.App;
+namespace Agc.Config;
 
 public sealed class AgcConfig
 {

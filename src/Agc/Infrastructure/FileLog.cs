@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace Agc.App;
+namespace Agc.Infrastructure;
 
 public interface IAgcLogger { void Info(string m); void Warning(string m); void Error(string m); }
 

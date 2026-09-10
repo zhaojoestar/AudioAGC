@@ -1,4 +1,4 @@
-using Agc.App;
+using Agc.Config;
 using Xunit;
 
 namespace Agc.Tests;

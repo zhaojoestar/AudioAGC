@@ -1,6 +1,6 @@
 using Microsoft.Win32;
 
-namespace Agc.App;
+namespace Agc.Infrastructure;
 
 public static class Autostart
 {

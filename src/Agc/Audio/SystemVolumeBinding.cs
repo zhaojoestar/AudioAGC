@@ -1,7 +1,8 @@
 using Agc.Dsp;
+using Agc.Infrastructure;
 using NAudio.CoreAudioApi;
 
-namespace Agc.App;
+namespace Agc.Audio;
 
 /// 监听系统默认播放设备（VB-Cable）端点音量 → 映射为 AGC 目标响度（0-100% 分段线性）与静音。
 /// 以 500ms 轮询读取（VB-Cable 端点的音量变更通知不可靠；轮询同时覆盖任务栏滑块、键盘音量键、程序内调节），

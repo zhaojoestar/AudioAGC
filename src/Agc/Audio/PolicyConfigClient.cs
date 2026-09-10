@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace Agc.App;
+namespace Agc.Audio;
 
 /// 通过 IPolicyConfig COM 把设备设为系统默认播放端点（无文档化 API 的常见互操作，社区标准做法）
 internal static class PolicyConfigClient

@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace Agc.App;
+namespace Agc.Config;
 
 public static class ConfigStore
 {

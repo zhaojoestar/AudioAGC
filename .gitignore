@@ -10,3 +10,7 @@ obj/
 ## OS
 Thumbs.db
 Desktop.ini
+
+## 工具/Agent 临时目录
+.claude-tmp-*/
+

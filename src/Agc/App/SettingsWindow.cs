@@ -68,9 +68,10 @@ public sealed class SettingsWindow : Form
         {
             try
             {
-                var cable = _devices.GetVirtualCableDevice();
-                if (cable == null) { MessageBox.Show("未见 VB-Cable。", "AGC"); return; }
-                _devices.SetDefaultPlaybackDevice(cable.ID);
+                // 必须以“播放侧”端点（CABLE Input）为默认播放；采集侧 CABLE Output 不是播放端点
+                var render = _devices.GetVirtualCableRenderDevice();
+                if (render == null) { MessageBox.Show("未找到可用的 VB-Cable 播放端点（CABLE Input）。\n请先在声音设置中启用 VB-Cable。", "AGC"); return; }
+                _devices.SetDefaultPlaybackDevice(render.ID);
                 MessageBox.Show("已设置。", "AGC");
             }
             catch (Exception ex) { MessageBox.Show("设置失败: " + ex.Message, "AGC", MessageBoxButtons.OK, MessageBoxIcon.Warning); }

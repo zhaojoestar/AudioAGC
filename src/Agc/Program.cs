@@ -51,15 +51,12 @@ internal static class Program
         {
             // 已完成首启的常驻运行：首启向导是唯一会调 engine.Start() 的地方，
             // 此处必须显式启动引擎——否则第二次启动起程序只是空托盘、不处理音频。
-            try
+            if (!engine.Start())
             {
-                engine.Start();
-            }
-            catch (Exception ex)
-            {
-                logger.Error("engine start failed: " + ex.Message);
-                MessageBox.Show("无法启动音频引擎：\n" + ex.Message, "AGC",
+                logger.Error("engine start failed: " + engine.LastStartError);
+                MessageBox.Show("无法启动音频引擎：\n" + engine.LastStartError, "AGC",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
+                // 引擎进入自动重试：声卡恢复（启用/重装/采样率改回）后 ~2s 内自动启动，无需重启 AGC
             }
         }
 

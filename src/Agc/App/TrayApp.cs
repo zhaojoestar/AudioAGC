@@ -48,9 +48,13 @@ public sealed class TrayApp : ApplicationContext
         _paused = !_paused;
         _pipeline.Enabled = !_paused;
         _pausedMenuItem.Text = _paused ? "恢复自动音量" : "启动/暂停自动音量";
-        _icon.Text = _paused ? "AGC · 已暂停（旁路）" : "AGC · 音量自动稳定中";
+        _icon.Text = StatusText();
         _log.Info(_paused ? "user paused (bypass)" : "user resumed");
     }
+
+    private string StatusText() => _paused ? "AGC · 已暂停（旁路）"
+        : _engine.IsRunning ? "AGC · 音量自动稳定中"
+        : "AGC · 等待声卡…";
 
     private void ShowSettings()
     {
@@ -79,21 +83,23 @@ public sealed class TrayApp : ApplicationContext
             }
         }
 
-        try { _engine.Start(); }
-        catch (Exception ex)
+        if (!_engine.Start())
         {
-            MessageBox.Show("无法启动音频引擎：\n" + ex.Message, "AGC", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show("无法启动音频引擎：\n" + _engine.LastStartError, "AGC", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
-        if (_devices.IsVirtualCablePresent() && MessageBox.Show(
+        if (MessageBox.Show(
                 "将 VB-Cable 设为默认输出设备（推荐）？\n若想亲自控制，也可从系统设置手动修改。",
                 "AGC - 默认设备", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
         {
             try
             {
-                var dev = _devices.GetVirtualCableDevice();
-                if (dev != null) _devices.SetDefaultPlaybackDevice(dev.ID);
+                // 默认输出须指向“播放侧”端点（CABLE Input）——采集侧 CABLE Output 的 ID 不是播放端点，
+                // 以它作默认播放是错误路由（旧实现正是传了采集端点 ID）。
+                var render = _devices.GetVirtualCableRenderDevice();
+                if (render == null) throw new InvalidOperationException("VB-Cable 播放端点（CABLE Input）不可用");
+                _devices.SetDefaultPlaybackDevice(render.ID);
             }
             catch (Exception ex) { MessageBox.Show("自动设置失败，请手动设置：设置 → 系统 → 声音 → 输出设备。\n" + ex.Message, "AGC", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         }
@@ -106,10 +112,25 @@ public sealed class TrayApp : ApplicationContext
     }
 
     /// 每 100ms 调用的 UI 状态刷新（由 Program 的 Timer 驱动）
+    private long _lastDiagTicks;   // TODO(temp): 体积音量诊断，验证后删除
+    private const long DiagEveryMs = 2000;
+
     public void OnTickUi()
     {
+        // 引擎未运行（启动失败/等待声卡）时图标明示，不显示误导性的“音量自动稳定中”
+        string text = StatusText();
+        if (_icon.Text != text) _icon.Text = text;
+
         if (_paused) return;
         var snap = _pipeline.Snapshot();
+        long now = Environment.TickCount64;   // TODO(temp): 诊断日志
+        if (now - _lastDiagTicks >= DiagEveryMs)
+        {
+            _lastDiagTicks = now;
+            double input = double.IsFinite(snap.MomentaryLufs) ? snap.MomentaryLufs - snap.GainDb : double.NaN;
+            _log.Info($"diag: vol={_volumeBinding.CurrentPercent}% gainT={snap.TargetDb:F1} gain={snap.GainDb:F1} " +
+                      $"in={input:F1} mom={snap.MomentaryLufs:F1} st={snap.ShortTermLufs:F1} int={snap.IntegratedLufs:F1}");
+        }
         if (snap.AtPositiveClamp && _config.LowVolumeNotify && !_lowVolumeNotified)
         {
             _lowVolumeNotified = true;

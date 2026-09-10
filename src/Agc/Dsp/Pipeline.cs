@@ -2,7 +2,7 @@ namespace Agc.Dsp;
 
 public struct PipelineStats
 {
-    public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb;
+    public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb, TargetDb;
     public bool Enabled, AtPositiveClamp, IsSilent, Muted;
 }
 
@@ -20,7 +20,7 @@ public sealed class Pipeline
     private double _targetDb;
     private double _maxRateDbPerSec;
     private double _elapsed;
-    private double _snapMomentary, _snapShort, _snapIntegrated, _snapGain;
+    private double _snapMomentary, _snapShort, _snapIntegrated, _snapGain, _snapTarget;
     private bool _snapClamp, _snapSilent;
 
     public Pipeline(LoudnessMeter meter, GainController controller, GainSmoother smoother, PeakLimiter limiter)
@@ -58,6 +58,7 @@ public sealed class Pipeline
         _meter.Process(channels, frameCount);   // 闭环：测量点在增益之后
         _limiter.Process(channels, frameCount); // 最后限幅
         Volatile.Write(ref _snapGain, _smoother.CurrentGainDb);
+        Volatile.Write(ref _snapTarget, Volatile.Read(ref _targetDb));
         Volatile.Write(ref _snapMomentary, _meter.MomentaryLUFS);
         Volatile.Write(ref _snapShort, _meter.ShortTermLUFS);
         Volatile.Write(ref _snapIntegrated, _meter.IntegratedLUFS);
@@ -70,8 +71,11 @@ public sealed class Pipeline
     {
         if (!Volatile.Read(ref _enabled)) return;
         _elapsed += _tickPeriod;
+        // 传入实际生效增益（GainSmoother 当前值）作为闭环基准，而非控制器内部指令：
+        // 指令与实际经速率限幅解耦，以指令为基准会 windup 到 ±15 轨（实机律动→忽大忽小根因）
         var (target, rate) = _controller.Update(
-            _meter.MomentaryLUFS, _meter.ShortTermLUFS, _meter.IntegratedLUFS, _elapsed);
+            _meter.MomentaryLUFS, _meter.ShortTermLUFS, _meter.IntegratedLUFS,
+            _smoother.CurrentGainDb, _elapsed);
         if (_controller.ConsumeSilenceReset())
         {
             _meter.ResetIntegrated();
@@ -96,6 +100,7 @@ public sealed class Pipeline
         ShortTermLufs = Volatile.Read(ref _snapShort),
         IntegratedLufs = Volatile.Read(ref _snapIntegrated),
         GainDb = Volatile.Read(ref _snapGain),
+        TargetDb = Volatile.Read(ref _snapTarget),
         Enabled = Volatile.Read(ref _enabled),
         AtPositiveClamp = Volatile.Read(ref _snapClamp),
         IsSilent = Volatile.Read(ref _snapSilent),

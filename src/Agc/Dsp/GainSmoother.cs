@@ -8,7 +8,8 @@ public sealed class GainSmoother
 
     public GainSmoother(int sampleRate = 48000) { _sampleRate = sampleRate; }
 
-    public double CurrentGainDb => _gainDb;
+    /// 控制线程读（Pipeline.Tick 用真值做闭环基准）；音频线程每样本写，读侧 Volatile 防撕裂
+    public double CurrentGainDb => Volatile.Read(ref _gainDb);
 
     public void Reset() { _gainDb = 0; _targetDb = 0; }
 

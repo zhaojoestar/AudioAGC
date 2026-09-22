@@ -69,4 +69,56 @@ public class SegmentGateTests
         Run(g, -50.0, 0.2);                            // 越过 -55 起始线
         Assert.Equal(SegmentState.Active, g.State);
     }
+
+    [Theory]
+    [InlineData(1.0)]
+    [InlineData(3.0)]                                  // 设置范围下界（设计 §7.1 N 值边界）
+    [InlineData(60.0)]                                 // 设置范围上界（设计 §7.1 N 值边界）
+    public void SilenceExactlyGapSec_Arms(double gapSec)
+    {
+        // 恰等边界：静音累计恰好 N 秒即应转移（浮点累加不得欠 1 tick）
+        var g = NewGate(gapSec: gapSec);
+        Run(g, Quiet, gapSec);
+        Assert.Equal(SegmentState.Armed, g.State);     // Listening → Armed 恰等边界
+        g.Reset();
+        Run(g, Loud, 6.0);
+        Assert.Equal(SegmentState.Frozen, g.State);
+        Run(g, Quiet, gapSec);
+        Assert.Equal(SegmentState.Armed, g.State);     // Frozen → Armed 恰等边界同样成立
+    }
+
+    [Fact]
+    public void HeadExactlyWindowSec_Freezes()
+    {
+        // 恰等边界：段头有声累计恰好 T=5s 即冻结（StartupSound 前序 0.3s 偷跑了 0.2s head，
+        // 恰等语义由本例钉住）
+        var g = NewGate();
+        g.Tick(Loud);                                  // 进 Active，head 从此刻起算
+        Run(g, Loud, 5.0);
+        Assert.Equal(SegmentState.Frozen, g.State);
+    }
+
+    [Fact]
+    public void NanTick_CountsAsSilence()
+    {
+        // NaN = 无声（有意与 GainController 的 NaN 语义相反，理由见 SegmentGate.Tick 注释）：
+        // 计量预热期 LoudnessMeter 输出 NaN，门应照常累计静音
+        var g = NewGate(gapSec: 1.0);
+        Run(g, Loud, 6.0);
+        Assert.Equal(SegmentState.Frozen, g.State);
+        Run(g, double.NaN, 1.5);
+        Assert.Equal(SegmentState.Armed, g.State);
+    }
+
+    [Fact]
+    public void DisabledGate_StaysListeningAndIgnoresEverything()
+    {
+        var g = NewGate();
+        g.Options.Enabled = false;
+        Run(g, Loud, 6.0);                             // 旁路（A/B 实时模式入口）：不做段判定
+        Assert.Equal(SegmentState.Listening, g.State);
+        Run(g, Quiet, 2.0);                            // 静音越过 gapSec 也不进 Armed
+        Assert.Equal(SegmentState.Listening, g.State);
+        Assert.False(g.ConsumeSegmentStart(), "旁路不产生段开始标记");
+    }
 }

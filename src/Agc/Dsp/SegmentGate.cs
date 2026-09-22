@@ -11,7 +11,8 @@ public sealed class SegmentGateOptions
     public double SilenceGateLufs = -60.0;
     /// 起始确认回差：超过门限 +5 dB 才算“恢复有声”（防门限附近抖动）
     public double OnsetMarginDb = 5.0;
-    /// 段头活跃期时长（s）：内允许实时归位，到点冻结
+    /// 段头活跃期时长（s）：内允许实时归位，到点冻结。
+    /// 设计 §5 口径：T=5s 为常量、不进设置；此字段仅供测试/调参，勿暴露到设置 UI。
     public double HeadWindowSec = 5.0;
     /// ②SMTC 媒体切换信号开关
     public bool UseSmtc = true;
@@ -40,7 +41,11 @@ public sealed class SegmentGate
         _tickPeriod = tickPeriodSec;
     }
 
-    /// 运行期热改参数（设置窗保存时直写），Tick 每次现读
+    /// 运行期热改参数（设置窗保存时直写），Tick 每次现读。
+    /// 线程契约：写方 = UI/控制线程（设置窗保存）；读方 = 控制线程 Tick（②③ NotifyBoundary 接线后
+    /// 任意线程调用方亦现读同批字段）。x64 上各字段对齐的单读/单写不撕裂，但一次 Tick 内跨字段可能
+    /// 混读新旧参数组——有意接受的良性竞态，后果有界（≤1 tick 的参数陈旧，至多多/少判一次边界），
+    /// 故不加锁、不做不可变快照；有意区别于 Pipeline.cs 的 Volatile 公约，勿据此过度加锁。
     public SegmentGateOptions Options => _o;
     public bool Enabled => _o.Enabled;
     public SegmentState State { get; private set; } = SegmentState.Listening;
@@ -66,15 +71,21 @@ public sealed class SegmentGate
     {
         if (!_o.Enabled) { Reset(); return; }
 
+        // NaN/非有限值视为无声——有意与 GainController 相反（那里 NaN < -70 为 false → 视为非静音）：
+        // 门判的是「有没有声」，而 LoudnessMeter 预热期/空窗返回 NaN（无测量），宁可当无声计入静音；
+        // 后人勿「统一两边 NaN 处理」而静默翻转段判定行为。
         bool silent = !double.IsFinite(momentaryLufs) || momentaryLufs < _o.SilenceGateLufs;
         if (silent) _silenceSec += _tickPeriod; else _silenceSec = 0;
 
+        // 计时比较一律 +1e-6 容差（同 GainController.AtPositiveClamp 先例）：_silenceSec/_headSec 逐
+        // tick 累加 _tickPeriod 有浮点误差（10 次得 0.9999999999999999），无容差则「≥ N 秒」在恰等
+        // 边界永不触发、实际退化为「≥ N+1 tick」；容差远小于 1 tick，不改变物理语义。
         switch (State)
         {
             case SegmentState.Listening:
                 // 尚无段（启动/旁路恢复后）：任何有声即视为第一段开始
                 if (!silent) EnterActive();
-                else if (_silenceSec >= _o.SilenceGapSec) State = SegmentState.Armed;
+                else if (_silenceSec + 1e-6 >= _o.SilenceGapSec) State = SegmentState.Armed;
                 break;
             case SegmentState.Armed:
                 // 已确认 ≥N 秒静音：需超过门限 + 回差才认定“恢复有声”
@@ -86,11 +97,11 @@ public sealed class SegmentGate
                 if (!silent) _headSec += _tickPeriod;
                 // 离开 Active（冻结，或静音直接再等新段）时未消费的段开始标记一并失效：
                 // 否则陈旧标记会被误读成“又开始了一个新段”（短间歇/再静音后不应重调）
-                if (_silenceSec >= _o.SilenceGapSec) { State = SegmentState.Armed; _startPending = false; }
-                else if (_headSec >= _o.HeadWindowSec) { State = SegmentState.Frozen; _startPending = false; }
+                if (_silenceSec + 1e-6 >= _o.SilenceGapSec) { State = SegmentState.Armed; _startPending = false; }
+                else if (_headSec + 1e-6 >= _o.HeadWindowSec) { State = SegmentState.Frozen; _startPending = false; }
                 break;
             case SegmentState.Frozen:
-                if (_silenceSec >= _o.SilenceGapSec) State = SegmentState.Armed;
+                if (_silenceSec + 1e-6 >= _o.SilenceGapSec) State = SegmentState.Armed;
                 break;
         }
     }

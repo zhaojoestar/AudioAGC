@@ -51,5 +51,7 @@ public static class ConfigStore
     private static void Clamp(AgcConfig cfg)
     {
         cfg.TargetLufs = Math.Clamp(cfg.TargetLufs, -30, -8);
+        cfg.SegmentSilenceGapSec = Math.Clamp(cfg.SegmentSilenceGapSec, 3, 60);
+        cfg.SegmentSilenceGateLufs = Math.Clamp(cfg.SegmentSilenceGateLufs, -80, -40);
     }
 }

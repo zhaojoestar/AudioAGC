@@ -60,4 +60,47 @@ public class ConfigStoreTests : IDisposable
         var text = File.ReadAllText(Path1);
         Assert.Contains("TargetLufs", text);
     }
+
+    [Fact]
+    public void SegmentFields_DefaultAndRoundTrip()
+    {
+        var cfg = new AgcConfig
+        {
+            SegmentModeEnabled = false,
+            SegmentSilenceGapSec = 20,
+            SegmentSilenceGateLufs = -50,
+            SegmentUseSmtc = false,
+            SegmentUseSessionEvents = false,
+        };
+        ConfigStore.Save(Path1, cfg);
+        var loaded = ConfigStore.Load(Path1);
+        Assert.False(loaded.SegmentModeEnabled);
+        Assert.Equal(20.0, loaded.SegmentSilenceGapSec, 3);
+        Assert.Equal(-50.0, loaded.SegmentSilenceGateLufs, 3);
+        Assert.False(loaded.SegmentUseSmtc);
+        Assert.False(loaded.SegmentUseSessionEvents);
+    }
+
+    [Fact]
+    public void OldConfig_WithoutSegmentFields_Defaults()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(Path1, "{\"TargetLufs\": -16, \"Autostart\": false }");
+        var cfg = ConfigStore.Load(Path1);
+        Assert.True(cfg.SegmentModeEnabled);
+        Assert.Equal(10.0, cfg.SegmentSilenceGapSec, 3);
+        Assert.Equal(-60.0, cfg.SegmentSilenceGateLufs, 3);
+        Assert.True(cfg.SegmentUseSmtc);
+        Assert.True(cfg.SegmentUseSessionEvents);
+    }
+
+    [Fact]
+    public void SegmentFields_ClampedOnLoad()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(Path1, "{\"SegmentSilenceGapSec\": 100, \"SegmentSilenceGateLufs\": -10 }");
+        var cfg = ConfigStore.Load(Path1);
+        Assert.Equal(60.0, cfg.SegmentSilenceGapSec, 3);
+        Assert.Equal(-40.0, cfg.SegmentSilenceGateLufs, 3);
+    }
 }

@@ -1,5 +1,8 @@
 namespace Agc.Dsp;
 
+/// 边界信号来源（供按来源过滤开关使用）
+public enum SegmentBoundarySource { Smtc, AudioSession }
+
 public enum SegmentState { Listening, Armed, Active, Frozen }
 
 public sealed class SegmentGateOptions
@@ -46,6 +49,7 @@ public sealed class SegmentGate
     private double _headSec;
     private double _onsetSec;
     private bool _startPending;
+    private int _boundaryPending;
 
     public SegmentGate(SegmentGateOptions options, double tickPeriodSec = 0.1)
     {
@@ -77,6 +81,7 @@ public sealed class SegmentGate
         _headSec = 0;
         _onsetSec = 0;
         _startPending = false;
+        Interlocked.Exchange(ref _boundaryPending, 0);
     }
 
     /// 控制线程每 100ms 调用。momentaryLufs：增益后瞬时响度（NaN/低于门限 = 无声）。
@@ -88,6 +93,10 @@ public sealed class SegmentGate
         // 门判的是「有没有声」，而 LoudnessMeter 预热期/空窗返回 NaN（无测量），宁可当无声计入静音；
         // 后人勿「统一两边 NaN 处理」而静默翻转段判定行为。
         bool silent = !double.IsFinite(momentaryLufs) || momentaryLufs < _o.SilenceGateLufs;
+
+        // ②③ 边界事件：任意状态直接开新段（重开段头活跃期，不需要先静音）
+        if (Interlocked.Exchange(ref _boundaryPending, 0) == 1) { EnterActive(); return; }
+
         if (silent) _silenceSec += _tickPeriod; else _silenceSec = 0;
 
         // 计时比较一律带 TimeEpsilonSec 容差（缘由见常量注释）：恰等边界不欠 1 tick
@@ -121,6 +130,16 @@ public sealed class SegmentGate
                 if (_silenceSec + TimeEpsilonSec >= _o.SilenceGapSec) State = SegmentState.Armed;
                 break;
         }
+    }
+
+    /// 外部信号源（②SMTC / ③会话）报“新音频开始”；任意线程可调。
+    /// 冲击吸收：窗口内的多次触发合并为一次（pending 标志，Tick 节拍消费）。
+    public void NotifyBoundary(SegmentBoundarySource source)
+    {
+        if (!_o.Enabled) return;
+        if (source == SegmentBoundarySource.Smtc && !_o.UseSmtc) return;
+        if (source == SegmentBoundarySource.AudioSession && !_o.UseSessionEvents) return;
+        Interlocked.Exchange(ref _boundaryPending, 1);
     }
 
     private void EnterActive()

@@ -164,4 +164,70 @@ public class SegmentGateTests
         Assert.Equal(SegmentState.Active, g.State);
         Assert.True(g.ConsumeSegmentStart());
     }
+
+    [Fact]
+    public void BoundaryEvent_FromFrozen_OpensNewSegment()
+    {
+        var g = NewGate();
+        Run(g, Loud, 6.0);
+        Assert.Equal(SegmentState.Frozen, g.State);
+        g.NotifyBoundary(SegmentBoundarySource.Smtc);
+        g.Tick(Loud);
+        Assert.Equal(SegmentState.Active, g.State);
+        Assert.True(g.ConsumeSegmentStart());
+    }
+
+    [Fact]
+    public void BoundaryEvent_Burst_CollapsesToOneSegmentStart()
+    {
+        var g = NewGate();
+        g.NotifyBoundary(SegmentBoundarySource.Smtc);
+        g.NotifyBoundary(SegmentBoundarySource.Smtc);
+        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
+        g.Tick(Loud);
+        Assert.True(g.ConsumeSegmentStart());
+        Run(g, Loud, 0.5);
+        Assert.False(g.ConsumeSegmentStart(), "多次触发应合并为一次段开始");
+    }
+
+    [Fact]
+    public void BoundaryEvent_DuringActive_RestartsHeadWindow()
+    {
+        var g = NewGate();
+        Run(g, Loud, 3.0);                             // 活跃期内（head 2.9s < 5s）
+        Assert.Equal(SegmentState.Active, g.State);
+        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
+        g.Tick(Loud);                                  // 重开活跃期
+        Assert.True(g.ConsumeSegmentStart());
+        Run(g, Loud, 5.0);                             // 从头再数 5s 才冻结
+        Assert.Equal(SegmentState.Frozen, g.State);
+    }
+
+    [Fact]
+    public void DisabledSource_IsIgnored()
+    {
+        var g = NewGate();
+        g.Options.UseSmtc = false;
+        g.Options.UseSessionEvents = false;
+        Run(g, Loud, 6.0);
+        Assert.Equal(SegmentState.Frozen, g.State);
+        g.NotifyBoundary(SegmentBoundarySource.Smtc);
+        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
+        Run(g, Loud, 0.5);
+        Assert.Equal(SegmentState.Frozen, g.State);
+        Assert.False(g.ConsumeSegmentStart());
+    }
+
+    [Fact]
+    // 方法名与既有 DisabledGate_StaysListeningAndIgnoresEverything（旁路语义锚）重名会撞 CS0111，
+    // 仅给本例改名以作区分（计划该测试在 Task 1 审查落地同名测试之前编写）；用例体逐字保留。
+    public void DisabledGate_StaysListeningAndIgnoresBoundaryEvents()
+    {
+        var g = NewGate();
+        g.Options.Enabled = false;
+        g.NotifyBoundary(SegmentBoundarySource.Smtc);
+        Run(g, Loud, 3.0);
+        Assert.Equal(SegmentState.Listening, g.State);
+        Assert.False(g.ConsumeSegmentStart());
+    }
 }

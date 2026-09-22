@@ -33,7 +33,10 @@ internal static class Program
         var controller = new GainController(new GainControllerOptions { TargetLufs = config.TargetLufs });
         var smoother = new GainSmoother();
         var limiter = new PeakLimiter();
-        var pipeline = new Pipeline(meter, controller, smoother, limiter);
+        // gate 禁用 = 旧实时模式：分段调音的配置/信号源组装到位前必须保持现有行为
+        // （组装任务会把本行换成按 config 构造 gate 的版本）
+        var pipeline = new Pipeline(meter, controller, smoother, limiter,
+            new SegmentGate(new SegmentGateOptions { Enabled = false }));
 
         var logger = config.LoggingEnabled ? log : (IAgcLogger)new NullLogger();
         // 目标响度跟随系统音量（任务栏/音量键）：启动时推当前音量 → 目标响度与静音

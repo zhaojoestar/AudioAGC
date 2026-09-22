@@ -7,13 +7,14 @@ public class PipelineTests
 {
     private const int Fs = 48000;
 
-    private static Pipeline New()
+    private static Pipeline New(SegmentGate? gate = null)
     {
         var meter = new LoudnessMeter(new KWeighting());
         var controller = new GainController(new GainControllerOptions());
         var smoother = new GainSmoother(Fs);
         var limiter = new PeakLimiter(Fs);
-        return new Pipeline(meter, controller, smoother, limiter);
+        gate ??= new SegmentGate(new SegmentGateOptions { Enabled = false });
+        return new Pipeline(meter, controller, smoother, limiter, gate);
     }
 
     [Fact]
@@ -104,5 +105,43 @@ public class PipelineTests
         Assert.True(pipe.Snapshot().Muted);
         pipe.SetMute(false);
         Assert.False(pipe.Snapshot().Muted);
+    }
+
+    private static void PumpSound(Pipeline pipe, double seconds)
+    {
+        int frames = Fs / 10;                          // 100ms 块
+        var rng = new Random(4242);
+        int n = (int)(seconds * 10);
+        for (int i = 0; i < n; i++)
+        {
+            var l = new float[frames];
+            var r = new float[frames];
+            for (int s = 0; s < frames; s++)
+            {
+                l[s] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
+                r[s] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
+            }
+            pipe.Process(new[] { l, r }, frames);
+            pipe.Tick();
+        }
+    }
+
+    [Fact]
+    public void SegmentMode_BoundaryReopensSegment()
+    {
+        var pipe = New(new SegmentGate(new SegmentGateOptions { SilenceGapSec = 1.0 }));
+        PumpSound(pipe, 6.0);                          // 活跃期 5s → 冻结
+        Assert.Equal(SegmentState.Frozen, pipe.Snapshot().SegmentState);
+        pipe.NotifySegmentBoundary(SegmentBoundarySource.Smtc);
+        pipe.Tick();
+        Assert.Equal(SegmentState.Active, pipe.Snapshot().SegmentState);
+    }
+
+    [Fact]
+    public void RealtimeMode_GateDisabled_KeepsListening()
+    {
+        var pipe = New();                              // gate 禁用 = 实时模式
+        PumpSound(pipe, 8.0);
+        Assert.Equal(SegmentState.Listening, pipe.Snapshot().SegmentState);
     }
 }

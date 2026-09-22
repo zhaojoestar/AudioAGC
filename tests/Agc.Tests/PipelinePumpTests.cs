@@ -50,7 +50,8 @@ public class PipelinePumpTests
         var controller = new GainController(new GainControllerOptions { TargetLufs = TargetLufs }, 0.1);
         var smoother = new GainSmoother(Rate);
         var limiter = new PeakLimiter(Rate);
-        var pipeline = new Pipeline(meter, controller, smoother, limiter);
+        var pipeline = new Pipeline(meter, controller, smoother, limiter,
+            new SegmentGate(new SegmentGateOptions { Enabled = false }));
 
         int frames = Rate / 10;
         int total = (int)(TotalSec * 10);

@@ -4,6 +4,7 @@ public struct PipelineStats
 {
     public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb, TargetDb;
     public bool Enabled, AtPositiveClamp, IsSilent, Muted;
+    public SegmentState SegmentState;
 }
 
 public sealed class Pipeline
@@ -12,6 +13,7 @@ public sealed class Pipeline
     private readonly GainController _controller;
     private readonly GainSmoother _smoother;
     private readonly PeakLimiter _limiter;
+    private readonly SegmentGate _gate;
     private readonly double _tickPeriod;
 
     // 跨线程共享（音频线程写/读、控制线程写），一律用 Volatile 操作
@@ -22,12 +24,21 @@ public sealed class Pipeline
     private double _elapsed;
     private double _snapMomentary, _snapShort, _snapIntegrated, _snapGain, _snapTarget;
     private bool _snapClamp, _snapSilent;
+    private int _snapSegmentState;
 
-    public Pipeline(LoudnessMeter meter, GainController controller, GainSmoother smoother, PeakLimiter limiter)
+    public Pipeline(LoudnessMeter meter, GainController controller, GainSmoother smoother,
+        PeakLimiter limiter, SegmentGate gate)
     {
         _meter = meter; _controller = controller; _smoother = smoother; _limiter = limiter;
+        _gate = gate;
         _tickPeriod = 0.1;
     }
+
+    /// 设置窗热改分段参数用（SegmentGateOptions 直写）
+    public SegmentGate Gate => _gate;
+
+    /// 外部边界信号（②SMTC / ③会话）：任意线程可调，Tick 节拍消费（冲击吸收在 gate 内）
+    public void NotifySegmentBoundary(SegmentBoundarySource source) => _gate.NotifyBoundary(source);
 
     public bool Enabled
     {
@@ -71,11 +82,23 @@ public sealed class Pipeline
     {
         if (!Volatile.Read(ref _enabled)) return;
         _elapsed += _tickPeriod;
+
+        // 分段模式：段状态机先行。Active（段头活跃期）→ 实时归位；其余状态冻结。
+        // gate 禁用（实时模式）时 State 恒 Listening 且 Enabled=false → frozenHold=false，
+        // 控制器行为与旧实时模式逐条一致。
+        _gate.Tick(_meter.MomentaryLUFS);
+        if (_gate.ConsumeSegmentStart())
+        {
+            _meter.ResetIntegrated();   // 新段：清掉上一段内容的集成基准，避免陈旧基准误配增益
+        }
+        bool frozenHold = _gate.Enabled && _gate.State != SegmentState.Active;
+        Volatile.Write(ref _snapSegmentState, (int)_gate.State);
+
         // 传入实际生效增益（GainSmoother 当前值）作为闭环基准，而非控制器内部指令：
         // 指令与实际经速率限幅解耦，以指令为基准会 windup 到 ±15 轨（实机律动→忽大忽小根因）
         var (target, rate) = _controller.Update(
             _meter.MomentaryLUFS, _meter.ShortTermLUFS, _meter.IntegratedLUFS,
-            _smoother.CurrentGainDb, _elapsed);
+            _smoother.CurrentGainDb, _elapsed, frozenHold);
         if (_controller.ConsumeSilenceReset())
         {
             _meter.ResetIntegrated();
@@ -104,7 +127,8 @@ public sealed class Pipeline
         Enabled = Volatile.Read(ref _enabled),
         AtPositiveClamp = Volatile.Read(ref _snapClamp),
         IsSilent = Volatile.Read(ref _snapSilent),
-        Muted = Volatile.Read(ref _muted)
+        Muted = Volatile.Read(ref _muted),
+        SegmentState = (SegmentState)Volatile.Read(ref _snapSegmentState)
     };
 
     public void ResetAfterBypass()
@@ -112,5 +136,6 @@ public sealed class Pipeline
         _smoother.Reset();
         _controller.Reset();
         _meter.ResetIntegrated();
+        _gate.Reset();
     }
 }

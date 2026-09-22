@@ -2,7 +2,8 @@
   <PropertyGroup>
     <!-- WinExe：GUI 子系统。用 Exe 会编译成控制台程序，开机自启时必然弹出黑窗口。 -->
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <!-- windows10.0.19041.0：解锁 WinRT 投影（Windows.Media.Control / SMTC），需 .NET 8 SDK -->
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

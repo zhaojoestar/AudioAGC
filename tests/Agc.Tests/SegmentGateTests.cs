@@ -14,7 +14,7 @@ public class SegmentGateTests
 
     private static void Run(SegmentGate g, double lufs, double seconds)
     {
-        int n = (int)(seconds / TickSec);
+        int n = (int)Math.Round(seconds / TickSec);  // Round 而非截断：非整倍数秒不留偏差
         for (int i = 0; i < n; i++) g.Tick(lufs);
     }
 
@@ -40,7 +40,7 @@ public class SegmentGateTests
         Run(g, Quiet, 1.5);                            // 静音 ≥ 1s
         Assert.Equal(SegmentState.Armed, g.State);
         Assert.False(g.ConsumeSegmentStart());
-        Run(g, Loud, 0.2);                             // 恢复有声 → 新段
+        Run(g, Loud, 0.5);                             // 恢复有声并持续过 400ms 确认窗 → 新段
         Assert.Equal(SegmentState.Active, g.State);
         Assert.True(g.ConsumeSegmentStart());
     }
@@ -66,7 +66,7 @@ public class SegmentGateTests
         Assert.Equal(SegmentState.Armed, g.State);
         Run(g, -58.0, 1.0);                            // 回差带内（-60 ~ -55）：不算恢复
         Assert.Equal(SegmentState.Armed, g.State);
-        Run(g, -50.0, 0.2);                            // 越过 -55 起始线
+        Run(g, -50.0, 0.5);                            // 越过 -55 起始线并持续过 400ms 确认窗
         Assert.Equal(SegmentState.Active, g.State);
     }
 
@@ -120,5 +120,48 @@ public class SegmentGateTests
         Run(g, Quiet, 2.0);                            // 静音越过 gapSec 也不进 Armed
         Assert.Equal(SegmentState.Listening, g.State);
         Assert.False(g.ConsumeSegmentStart(), "旁路不产生段开始标记");
+    }
+
+    [Fact]
+    public void ActiveToArmed_ClearsUnconsumedSegmentStart()
+    {
+        // 回归锚：Active→Armed 直连（未经 Frozen、也未提前消费）同样清 _startPending，
+        // 否则陈旧标记会被误读成“又开始了一个新段”
+        var g = NewGate(gapSec: 1.0);
+        Run(g, Loud, 0.3);                             // Listening → Active，标记留下未消费
+        Run(g, Quiet, 1.5);                            // 静音 ≥ gapSec → Active→Armed 直连
+        Assert.Equal(SegmentState.Armed, g.State);
+        Assert.False(g.ConsumeSegmentStart(), "Active→Armed 离开时未消费标记应失效");
+    }
+
+    [Fact]
+    public void Armed_TransientOnset_StaysArmed()
+    {
+        // 起始确认防抖（设计 §3.1「回差持续 400ms」）：瞬态越线（通知音/系统音效）不判新段，
+        // 且确认计数不得跨瞬态拼接出 400ms
+        var g = NewGate(gapSec: 1.0);
+        Run(g, Loud, 6.0);
+        Run(g, Quiet, 1.5);
+        Assert.Equal(SegmentState.Armed, g.State);
+        Run(g, Loud, 0.2);                             // 1~2 拍瞬态越线
+        Assert.Equal(SegmentState.Armed, g.State);
+        g.Tick(Quiet);                                 // 瞬态结束 → 确认清零
+        Run(g, Loud, 0.3);                             // 再 3 拍：不得与前 2 拍拼成 0.5s
+        Assert.Equal(SegmentState.Armed, g.State);
+        Assert.False(g.ConsumeSegmentStart(), "瞬态不产生段开始标记");
+    }
+
+    [Fact]
+    public void Armed_SustainedOnset_ConfirmsAfter400ms()
+    {
+        var g = NewGate(gapSec: 1.0);
+        Run(g, Loud, 6.0);
+        Run(g, Quiet, 1.5);
+        Assert.Equal(SegmentState.Armed, g.State);
+        Run(g, Loud, 0.3);                             // 确认窗未满（< 400ms）不触发
+        Assert.Equal(SegmentState.Armed, g.State);
+        Run(g, Loud, 0.2);                             // 持续越线累计 0.5s（≥ 400ms）→ 新段
+        Assert.Equal(SegmentState.Active, g.State);
+        Assert.True(g.ConsumeSegmentStart());
     }
 }

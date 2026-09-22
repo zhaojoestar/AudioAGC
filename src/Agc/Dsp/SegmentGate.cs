@@ -4,6 +4,9 @@ public enum SegmentState { Listening, Armed, Active, Frozen }
 
 public sealed class SegmentGateOptions
 {
+    // TODO(设置接入任务): 设置范围（SilenceGapSec 3–60s、SilenceGateLufs -80–-40）目前只活在注释里，
+    // 接入设置窗时照 GainController.SetTargetLufs 的 Math.Clamp 先例钳制（或在 SegmentGate 构造函数校验），
+    // 勿把 UI 值直接灌入——SilenceGapSec=0 会让每个静音拍都判成段边界。
     public bool Enabled = true;
     /// 静音持续 ≥ N 秒视为段边界（设置范围 3–60s）
     public double SilenceGapSec = 10.0;
@@ -24,15 +27,24 @@ public sealed class SegmentGateOptions
 /// 纯逻辑、无音频依赖：每 100ms 由 Pipeline.Tick 喂一次瞬时响度（NaN 视为无声）。
 /// 状态语义：
 ///   Listening 起步（无段）→ 有声即首段 Active；
-///   Armed 已确认 ≥N 秒静音、等待恢复（起始需越过门限+回差）；
+///   Armed 已确认 ≥N 秒静音、等待恢复（起始需越过门限+回差并持续 400ms 确认）；
 ///   Active 段头活跃期（只累计有声时间，起播缓冲静音不耗窗口）；
 ///   Frozen 增益冻结，直到静音 ≥N（→Armed）或外部边界事件。
 public sealed class SegmentGate
 {
+    /// 起始确认持续（s）：设计 §3.1「+5 dB 回差持续 400ms，防抖」是固定行为参数（同 GainController.TransitionSec
+    /// 先例），不进选项/设置——Armed 中瞬态（通知音/系统音效）单拍越线不得判新段。
+    private const double OnsetConfirmSec = 0.4;
+    /// 计时比较容差（s）：_silenceSec/_headSec 逐 tick 累加 _tickPeriod 有浮点误差（10 次 0.1 得
+    /// 0.9999999999999999），无容差则「≥ N 秒」在恰等边界永不触发、实际退化为「≥ N+1 tick」
+    /// （GainController.AtPositiveClamp 同因加 1e-6）；容差远小于 1 tick，不改变物理语义。
+    private const double TimeEpsilonSec = 1e-6;
+
     private readonly SegmentGateOptions _o;
     private readonly double _tickPeriod;
     private double _silenceSec;
     private double _headSec;
+    private double _onsetSec;
     private bool _startPending;
 
     public SegmentGate(SegmentGateOptions options, double tickPeriodSec = 0.1)
@@ -63,6 +75,7 @@ public sealed class SegmentGate
         State = SegmentState.Listening;
         _silenceSec = 0;
         _headSec = 0;
+        _onsetSec = 0;
         _startPending = false;
     }
 
@@ -77,31 +90,35 @@ public sealed class SegmentGate
         bool silent = !double.IsFinite(momentaryLufs) || momentaryLufs < _o.SilenceGateLufs;
         if (silent) _silenceSec += _tickPeriod; else _silenceSec = 0;
 
-        // 计时比较一律 +1e-6 容差（同 GainController.AtPositiveClamp 先例）：_silenceSec/_headSec 逐
-        // tick 累加 _tickPeriod 有浮点误差（10 次得 0.9999999999999999），无容差则「≥ N 秒」在恰等
-        // 边界永不触发、实际退化为「≥ N+1 tick」；容差远小于 1 tick，不改变物理语义。
+        // 计时比较一律带 TimeEpsilonSec 容差（缘由见常量注释）：恰等边界不欠 1 tick
         switch (State)
         {
             case SegmentState.Listening:
                 // 尚无段（启动/旁路恢复后）：任何有声即视为第一段开始
                 if (!silent) EnterActive();
-                else if (_silenceSec + 1e-6 >= _o.SilenceGapSec) State = SegmentState.Armed;
+                else if (_silenceSec + TimeEpsilonSec >= _o.SilenceGapSec) State = SegmentState.Armed;
                 break;
             case SegmentState.Armed:
-                // 已确认 ≥N 秒静音：需超过门限 + 回差才认定“恢复有声”
+                // 已确认 ≥N 秒静音：需超过门限 + 回差才认定“恢复有声”，且该起始条件须持续
+                // OnsetConfirmSec（设计 §3.1 防抖）——单拍瞬态越线（通知音/系统音效）不判新段，
+                // 条件中断即清零重新确认，不得跨瞬态拼接
                 if (double.IsFinite(momentaryLufs) &&
                     momentaryLufs >= _o.SilenceGateLufs + _o.OnsetMarginDb)
-                    EnterActive();
+                {
+                    _onsetSec += _tickPeriod;
+                    if (_onsetSec + TimeEpsilonSec >= OnsetConfirmSec) EnterActive();
+                }
+                else _onsetSec = 0;
                 break;
             case SegmentState.Active:
                 if (!silent) _headSec += _tickPeriod;
                 // 离开 Active（冻结，或静音直接再等新段）时未消费的段开始标记一并失效：
                 // 否则陈旧标记会被误读成“又开始了一个新段”（短间歇/再静音后不应重调）
-                if (_silenceSec + 1e-6 >= _o.SilenceGapSec) { State = SegmentState.Armed; _startPending = false; }
-                else if (_headSec + 1e-6 >= _o.HeadWindowSec) { State = SegmentState.Frozen; _startPending = false; }
+                if (_silenceSec + TimeEpsilonSec >= _o.SilenceGapSec) { State = SegmentState.Armed; _startPending = false; }
+                else if (_headSec + TimeEpsilonSec >= _o.HeadWindowSec) { State = SegmentState.Frozen; _startPending = false; }
                 break;
             case SegmentState.Frozen:
-                if (_silenceSec + 1e-6 >= _o.SilenceGapSec) State = SegmentState.Armed;
+                if (_silenceSec + TimeEpsilonSec >= _o.SilenceGapSec) State = SegmentState.Armed;
                 break;
         }
     }
@@ -111,6 +128,7 @@ public sealed class SegmentGate
         State = SegmentState.Active;
         _headSec = 0;
         _silenceSec = 0;
+        _onsetSec = 0;
         _startPending = true;
     }
 }

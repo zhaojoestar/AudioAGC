@@ -90,7 +90,7 @@ Listening ──静音累计 ≥ N 秒──▶ Armed ──恢复有声（+5 dB
 - 布局沿用 `SettingsWindow` 纵向流式面板：主复选 + 三个子项（勾选分段调音才可用，否则置灰）。
 - 状态栏增加当前段状态（Listening/Armed/Active/Frozen）便于体验调试。
 - 保存即热生效（下次边界判定用新参数，无需重启）。
-- 活跃期时长 T=5s 定为 `SegmentGate` 常量，不进设置（需要时再暴露）。
+- 活跃期时长 T=5s 定为 `SegmentGate` 常量，不进设置（需要时再暴露）。实现落点为 `SegmentGateOptions.HeadWindowSec` 公有字段（仅供测试/调参，不进设置 UI）。
 
 ## 6. 边界情况
 

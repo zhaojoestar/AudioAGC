@@ -26,15 +26,26 @@ public sealed class SettingsWindow : Form
     private CheckBox _logCheck = null!;
     private Button _setDefaultBtn = null!;
     private Button _saveBtn = null!;
+    private CheckBox _segmentCheck = null!;
+    private Label _gapLabel = null!;
+    private NumericUpDown _gapInput = null!;
+    private Label _gateLabel = null!;
+    private NumericUpDown _gateInput = null!;
+    private CheckBox _smtcCheck = null!;
+    private CheckBox _sessionCheck = null!;
+    private readonly SmtcSegmentSource _smtcSource;
+    private readonly SessionSegmentSource _sessionSource;
 
     public SettingsWindow(AgcConfig config, string configPath, DeviceManager devices,
-        Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, TrayApp tray)
+        Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, TrayApp tray,
+        SmtcSegmentSource smtcSource, SessionSegmentSource sessionSource)
     {
         _config = config; _configPath = configPath; _devices = devices;
         _pipeline = pipeline; _engine = engine; _volumeBinding = volumeBinding; _tray = tray;
+        _smtcSource = smtcSource; _sessionSource = sessionSource;
 
         Text = "AGC 设置";
-        ClientSize = new Size(420, 380);
+        ClientSize = new Size(420, 560);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -89,6 +100,54 @@ public sealed class SettingsWindow : Form
         layout.Controls.Add(_lowNotifyCheck);
         layout.Controls.Add(_logCheck);
 
+        // —— 分段调音 ——
+        _segmentCheck = new CheckBox
+        {
+            Text = "分段调音（每段音频开始时调一次，之后保持）",
+            Checked = _config.SegmentModeEnabled, AutoSize = true
+        };
+        _segmentCheck.CheckedChanged += (_, _) => UpdateSegmentChildEnabled();
+        layout.Controls.Add(_segmentCheck);
+
+        _gapLabel = new Label { Text = "静音持续（秒）≥ N 视作新段（3-60）", AutoSize = true };
+        _gapInput = new NumericUpDown
+        {
+            Minimum = 3, Maximum = 60, DecimalPlaces = 0,
+            Value = (decimal)Math.Clamp(_config.SegmentSilenceGapSec, 3, 60), Width = 80
+        };
+        layout.Controls.Add(_gapLabel);
+        layout.Controls.Add(_gapInput);
+
+        _gateLabel = new Label { Text = "静音电平门限（LUFS，-80 ~ -40）", AutoSize = true };
+        _gateInput = new NumericUpDown
+        {
+            Minimum = -80, Maximum = -40, DecimalPlaces = 0,
+            Value = (decimal)Math.Clamp(_config.SegmentSilenceGateLufs, -80, -40), Width = 80
+        };
+        layout.Controls.Add(_gateLabel);
+        layout.Controls.Add(_gateInput);
+
+        _smtcCheck = new CheckBox
+        {
+            Text = "媒体切换检测（SMTC，覆盖无缝连播）",
+            Checked = _config.SegmentUseSmtc, AutoSize = true
+        };
+        if (!_smtcSource.Available)
+        {
+            _smtcCheck.Enabled = false;
+            _smtcCheck.Text += "（本机不可用）";
+        }
+        layout.Controls.Add(_smtcCheck);
+
+        _sessionCheck = new CheckBox
+        {
+            Text = "应用起播检测（会话事件）",
+            Checked = _config.SegmentUseSessionEvents, AutoSize = true
+        };
+        layout.Controls.Add(_sessionCheck);
+
+        UpdateSegmentChildEnabled();
+
         // 保存/关闭
         _saveBtn = new Button { Text = "保存", Width = 100, AutoSize = false, Height = 30 };
         _saveBtn.Click += (_, _) => Save();
@@ -111,9 +170,30 @@ public sealed class SettingsWindow : Form
         string state = snap.Enabled ? "自动" : "已暂停";
         string clampHint = snap.AtPositiveClamp
             ? "\n提示：已达增益上限 +15 dB，建议调高系统音量。" : "";
+        string seg = _pipeline.Gate.Enabled
+            ? "    段状态：" + SegmentStateText(snap.SegmentState)
+            : "    段状态：实时模式";
         _statusLabel.Text =
             $"状态：{state}    响度：{FormatLufs(snap.MomentaryLufs)} LUFS（短时 {FormatLufs(snap.ShortTermLufs)}）" +
-            $"\n增益：{snap.GainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + clampHint;
+            $"\n增益：{snap.GainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + seg + clampHint;
+    }
+
+    private static string SegmentStateText(SegmentState s) => s switch
+    {
+        SegmentState.Listening => "监听中",
+        SegmentState.Armed => "待起始",
+        SegmentState.Active => "活跃期（调音中）",
+        SegmentState.Frozen => "冻结（保持）",
+        _ => s.ToString()
+    };
+
+    private void UpdateSegmentChildEnabled()
+    {
+        bool on = _segmentCheck.Checked;
+        _gapLabel.Enabled = _gapInput.Enabled = on;
+        _gateLabel.Enabled = _gateInput.Enabled = on;
+        _smtcCheck.Enabled = on && _smtcSource.Available;
+        _sessionCheck.Enabled = on;
     }
 
     private string FormatVolume()
@@ -134,6 +214,18 @@ public sealed class SettingsWindow : Form
         _config.Autostart = _autostartCheck.Checked;
         _config.LowVolumeNotify = _lowNotifyCheck.Checked;
         _config.LoggingEnabled = _logCheck.Checked;
+        _config.SegmentModeEnabled = _segmentCheck.Checked;
+        _config.SegmentSilenceGapSec = (double)_gapInput.Value;
+        _config.SegmentSilenceGateLufs = (double)_gateInput.Value;
+        _config.SegmentUseSmtc = _smtcCheck.Checked;
+        _config.SegmentUseSessionEvents = _sessionCheck.Checked;
+        // 热生效：直写运行中的段状态机选项（下次边界判定即用新参数，无需重启）
+        var opt = _pipeline.Gate.Options;
+        opt.Enabled = _config.SegmentModeEnabled;
+        opt.SilenceGapSec = _config.SegmentSilenceGapSec;
+        opt.SilenceGateLufs = _config.SegmentSilenceGateLufs;
+        opt.UseSmtc = _config.SegmentUseSmtc;
+        opt.UseSessionEvents = _config.SegmentUseSessionEvents;
         ConfigStore.Save(_configPath, _config);
         Autostart.Apply(_config.Autostart);
         MessageBox.Show("已保存", "AGC");

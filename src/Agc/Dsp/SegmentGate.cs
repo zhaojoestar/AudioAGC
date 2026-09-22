@@ -7,9 +7,10 @@ public enum SegmentState { Listening, Armed, Active, Frozen }
 
 public sealed class SegmentGateOptions
 {
-    // TODO(设置接入任务): 设置范围（SilenceGapSec 3–60s、SilenceGateLufs -80–-40）目前只活在注释里，
-    // 接入设置窗时照 GainController.SetTargetLufs 的 Math.Clamp 先例钳制（或在 SegmentGate 构造函数校验），
-    // 勿把 UI 值直接灌入——SilenceGapSec=0 会让每个静音拍都判成段边界。
+    // 设置范围（SilenceGapSec 3–60s、SilenceGateLufs -80–-40）由设置窗（NumericUpDown 限界 +
+    // 显示值 Math.Clamp）与 ConfigStore.Clamp（载入/保存）双层强制，UI 值不会以 0 灌入；
+    // SegmentGate 构造函数只校验 options 非 null、tickPeriodSec > 0，不做范围钳制/校验——
+    // 单测用 1s 间隙等范围外值做快速验证，范围语义属于设置层，勿在本类收窄而破坏测试口径。
     public bool Enabled = true;
     /// 静音持续 ≥ N 秒视为段边界（设置范围 3–60s）
     public double SilenceGapSec = 10.0;
@@ -53,6 +54,10 @@ public sealed class SegmentGate
 
     public SegmentGate(SegmentGateOptions options, double tickPeriodSec = 0.1)
     {
+        // 坏参数在构造即拦，不留到首次 Tick 才炸或静默退化：options 空引用迟早 NRE；
+        // tickPeriodSec ≤ 0 让静音/段头计时累加失效（0 = 永不超时、负 = 反向走表）
+        if (options == null) throw new ArgumentOutOfRangeException(nameof(options), "options 不能为空");
+        if (tickPeriodSec <= 0) throw new ArgumentOutOfRangeException(nameof(tickPeriodSec), "tickPeriodSec 必须 > 0");
         _o = options;
         _tickPeriod = tickPeriodSec;
     }
@@ -62,6 +67,8 @@ public sealed class SegmentGate
     /// 任意线程调用方亦现读同批字段）。x64 上各字段对齐的单读/单写不撕裂，但一次 Tick 内跨字段可能
     /// 混读新旧参数组——有意接受的良性竞态，后果有界（≤1 tick 的参数陈旧，至多多/少判一次边界），
     /// 故不加锁、不做不可变快照；有意区别于 Pipeline.cs 的 Volatile 公约，勿据此过度加锁。
+    /// State / ConsumeSegmentStart 同口径：State 由控制线程写、UI 线程读为良性陈旧读（状态栏显示迟 ≤1
+    /// 刷新周期无害）；_startPending 单写单读、机器字原子（同 x64 单读单写不撕裂），无需额外同步。
     public SegmentGateOptions Options => _o;
     public bool Enabled => _o.Enabled;
     public SegmentState State { get; private set; } = SegmentState.Listening;

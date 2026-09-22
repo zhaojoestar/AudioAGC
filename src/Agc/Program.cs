@@ -33,10 +33,15 @@ internal static class Program
         var controller = new GainController(new GainControllerOptions { TargetLufs = config.TargetLufs });
         var smoother = new GainSmoother();
         var limiter = new PeakLimiter();
-        // gate 禁用 = 旧实时模式：分段调音的配置/信号源组装到位前必须保持现有行为
-        // （组装任务会把本行换成按 config 构造 gate 的版本）
-        var pipeline = new Pipeline(meter, controller, smoother, limiter,
-            new SegmentGate(new SegmentGateOptions { Enabled = false }));
+        var gate = new SegmentGate(new SegmentGateOptions
+        {
+            Enabled = config.SegmentModeEnabled,
+            SilenceGapSec = config.SegmentSilenceGapSec,
+            SilenceGateLufs = config.SegmentSilenceGateLufs,
+            UseSmtc = config.SegmentUseSmtc,
+            UseSessionEvents = config.SegmentUseSessionEvents,
+        });
+        var pipeline = new Pipeline(meter, controller, smoother, limiter, gate);
 
         var logger = config.LoggingEnabled ? log : (IAgcLogger)new NullLogger();
         // 目标响度跟随系统音量（任务栏/音量键）：启动时推当前音量 → 目标响度与静音
@@ -45,7 +50,15 @@ internal static class Program
 
         var engine = new AudioEngine(devices, pipeline, logger);
 
-        var tray = new TrayApp(config, ConfigStore.DefaultPath, devices, pipeline, engine, volumeBinding, logger);
+        // ②③ 边界信号源：任意线程回调 → gate pending（Tick 节拍消费）
+        var smtcSource = new SmtcSegmentSource(logger);
+        smtcSource.BoundaryDetected += () => pipeline.NotifySegmentBoundary(SegmentBoundarySource.Smtc);
+        var sessionSource = new SessionSegmentSource(devices, logger);
+        sessionSource.BoundaryDetected += () => pipeline.NotifySegmentBoundary(SegmentBoundarySource.AudioSession);
+        Application.ApplicationExit += (_, _) => { sessionSource.Dispose(); smtcSource.Dispose(); };
+
+        var tray = new TrayApp(config, ConfigStore.DefaultPath, devices, pipeline, engine,
+            volumeBinding, logger, smtcSource, sessionSource);
 
         if (!config.FirstRunCompleted)
         {

@@ -281,4 +281,20 @@ public class SegmentGateTests
         Assert.Equal(SegmentState.Active, g.State);    // ②仍开：照常开新段
         Assert.True(g.ConsumeSegmentStart());
     }
+
+    [Fact]
+    public void Ctor_NullOptions_Throws()
+    {
+        // 构造校验（Task 1 审查 Minor）：options 非 null——空引用只能在首次 Tick 才炸，须在构造即拦
+        Assert.Throws<ArgumentOutOfRangeException>(() => new SegmentGate(null!, TickSec));
+    }
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(-0.1)]
+    public void Ctor_NonPositiveTickPeriod_Throws(double tickSec)
+    {
+        // 构造校验（Task 1 审查 Minor）：tickPeriodSec > 0——0/负节拍让静音/段头计时累加失效
+        Assert.Throws<ArgumentOutOfRangeException>(() => new SegmentGate(new SegmentGateOptions(), tickSec));
+    }
 }

@@ -869,13 +869,21 @@ public class BoundaryDebouncerTests
     public async Task BurstOfTriggers_FiresOnce()
     {
         int fired = 0;
-        using var d = new BoundaryDebouncer(TimeSpan.FromMilliseconds(80), () => Interlocked.Increment(ref fired));
+        // 窗口/间距 ≈ 200/15 ≈ 13×（时序测试口径 ≥10×）：任一间距被调度拉长到 >窗口才可能
+        // 把突发切成两段；fire 等待用条件轮询 + 慷慨上限，防池线程饥饿把回调压过固定等待界
+        // 造成偶发红（真实时序测试的固有余量，勿改回固定 Task.Delay 后即断言）。
+        using var d = new BoundaryDebouncer(TimeSpan.FromMilliseconds(200), () => Interlocked.Increment(ref fired));
         for (int i = 0; i < 5; i++)
         {
             d.Trigger();
             await Task.Delay(15);
         }
-        await Task.Delay(400);
+        long deadline = Environment.TickCount64 + 5000;
+        while (fired == 0 && Environment.TickCount64 < deadline)
+            await Task.Delay(10);
+        Assert.Equal(1, fired);
+        // 稳定观察：远超窗口后仍只有一次 fire（验证 5 次触发合并为一次，而非逐个发出）
+        await Task.Delay(500);
         Assert.Equal(1, fired);
     }
 
@@ -905,6 +913,12 @@ public class BoundaryDebouncerTests
         Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.Zero, TimeSpan.Zero));
         Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(3), TimeSpan.Zero));
         Assert.True(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(5)));
+
+        // 边界/反例钉死（口径：基线 ≥5s、回跳严格 >5s，恰好 5s 不算）
+        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(5), TimeSpan.Zero));                    // 恰好 5.000s 基线 + 恰好回跳 5.000s：不算
+        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5)));         // 恰好回跳 5.000s：不算
+        Assert.True(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(4999)));  // 回跳 5.001s（刚过门槛）：算
+        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(70)));        // 反例：位置前进（前跳）不算
     }
 }
 ```
@@ -923,11 +937,19 @@ namespace Agc.Audio;
 
 /// 触发合并：Trigger() 重置窗口；窗口内无新触发才真正发出一次回调。
 /// SMTC 换项常伴随多个元数据事件（标题/时间轴/播放状态），合并为一次段边界。
+/// 线程契约：Trigger() 任意线程可调（SMTC 事件线程），回调跑在线程池上，两者天然并发。
+/// 满窗判定用 TickCount64 时间戳余量法（尾沿防抖）：回调醒来距最近一次触发未满窗口就按
+/// 剩余时间重排、不发出，满窗才 _fire()——「吞触发」（取消并发 Trigger 刚重排的窗口）与
+/// 「多发」两个竞态方向都关闭；残余的「触发恰落在发出时刻」顶多多发一次，代价有界
+///（设计 §6：SMTC 误报 = 一次多余活跃期归位，无持续副作用）。
+/// Dispose 契约：Dispose 后不得再调用 Trigger()（Timer.Change 会抛回给调用方）；
+/// 在途回调可能晚于 Dispose 执行（Timer.Dispose 不排干已排队回调），重排路径有 ODE 兜底。
 public sealed class BoundaryDebouncer : IDisposable
 {
     private readonly TimeSpan _window;
     private readonly Action _fire;
     private readonly System.Threading.Timer _timer;
+    private long _lastTriggerMs;    // 最近一次 Trigger 的 Environment.TickCount64（满窗判定基准）
 
     public BoundaryDebouncer(TimeSpan window, Action fire)
     {
@@ -937,11 +959,30 @@ public sealed class BoundaryDebouncer : IDisposable
             Timeout.Infinite, Timeout.Infinite);
     }
 
-    public void Trigger() => _timer.Change(_window, Timeout.InfiniteTimeSpan);
+    public void Trigger()
+    {
+        Interlocked.Exchange(ref _lastTriggerMs, Environment.TickCount64);
+        _timer.Change(_window, Timeout.InfiniteTimeSpan);
+    }
 
     private void OnWindowElapsed()
     {
-        _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        // 距最近一次触发未满窗口 = 回调排队期间又有新触发（窗口已被重置）：按剩余时间重排、
+        // 本次不发出。此处绝不允许 Change(Infinite) 取消定时器——旧实现会把并发 Trigger 刚
+        // 重排的窗口一并取消，孤立触发被整体吞掉（池线程排队延迟即拉宽竞态窗口，SMTC 元数据
+        // 恰在系统忙碌时成簇到达）；任何 Trigger 都必须留下一次满窗评估。
+        long remainMs = (long)_window.TotalMilliseconds
+            - (Environment.TickCount64 - Interlocked.Read(ref _lastTriggerMs));
+        if (remainMs > 0)
+        {
+            try { _timer.Change(TimeSpan.FromMilliseconds(remainMs), Timeout.InfiniteTimeSpan); }
+            catch (ObjectDisposedException)
+            {
+                // Dispose 与在途回调并发：丢弃重排无语义损失（丢的只是关停期的尾沿）；
+                // 异常绝不能逃出线程池回调——未处理异常会直接终止进程
+            }
+            return;
+        }
         _fire();
     }
 
@@ -952,12 +993,17 @@ public sealed class BoundaryDebouncer : IDisposable
 /// a) 标题变化 = 换了视频/曲目；b) 时间轴大幅回跳 = 换项/跳转。
 public static class SmtcHeuristics
 {
+    /// 时间轴 5s 门槛（基线/回跳两处共用此常量，勿再内联魔法值）：
+    /// 基线口径「≥ 门槛」、回跳口径「> 门槛」（恰好 5s 不算），双口径有意不对称，
+    /// 边界由 BoundaryDebouncerTests 的边界/反例行钉死。
+    private static readonly TimeSpan JumpThreshold = TimeSpan.FromSeconds(5);
+
     public static bool IsTitleChange(string lastTitle, string newTitle)
         => lastTitle.Length > 0 && lastTitle != newTitle;
 
     /// 需已有 ≥5s 的时间轴位置，且回跳 >5s 才算（避免起播/首帧的 0 值抖动误报）
     public static bool IsPositionJumpBack(TimeSpan last, TimeSpan now)
-        => last > TimeSpan.FromSeconds(5) && now + TimeSpan.FromSeconds(5) < last;
+        => last >= JumpThreshold && now + JumpThreshold < last;
 }
 ```
 
@@ -972,6 +1018,8 @@ Expected: PASS（4 个测试）
 git add src/Agc/Audio/BoundaryDebouncer.cs tests/Agc.Tests/BoundaryDebouncerTests.cs
 git commit -m "feat: BoundaryDebouncer 触发合并与 SMTC 启发式纯函数"
 ```
+
+> 注（2026-09-22 质量审查回写）：上方代码块已含审查修复——尾沿防抖时间戳余量法（消灭吞触发/多发两侧竞态）、Dispose 与在途回调竞态防护（catch ODE + Dispose 后禁调 Trigger 契约）、5s 门槛常量化与判据边界/反例行、真实时序测试等待口径（窗口/间距 ≥10× + 条件轮询等 fire + 稳定观察段；Task 8+ 的时序测试沿用此口径）。
 
 ---
 

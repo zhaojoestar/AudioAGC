@@ -1151,9 +1151,14 @@ public sealed class SmtcSegmentSource : IDisposable
             string title = props.Title ?? "";
             lock (_sync)
             {
-                if (_titles.TryGetValue(s, out var last) && SmtcHeuristics.IsTitleChange(last, title))
-                    _debouncer.Trigger();
-                _titles[s] = title;
+                // 会话可能在 await 期间被清理（键已删）：仅键仍在（存活）才判读/回写，
+                // 否则会复活陈旧键（陈旧基线 + 泄漏，直到下次 SessionsChanged 才被修剪）
+                if (_titles.TryGetValue(s, out var last))
+                {
+                    if (SmtcHeuristics.IsTitleChange(last, title))
+                        _debouncer.Trigger();
+                    _titles[s] = title;
+                }
             }
         }
         catch { /* 元数据竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内）；已知残余：
@@ -1168,9 +1173,13 @@ public sealed class SmtcSegmentSource : IDisposable
             var now = s.GetTimelineProperties().Position;
             lock (_sync)
             {
-                if (_positions.TryGetValue(s, out var last) && SmtcHeuristics.IsPositionJumpBack(last, now))
-                    _debouncer.Trigger();
-                _positions[s] = now;
+                // 迟到的事件回调可能落在会话清理之后：仅键仍在（存活）才判读/回写，勿复活陈旧键
+                if (_positions.TryGetValue(s, out var last))
+                {
+                    if (SmtcHeuristics.IsPositionJumpBack(last, now))
+                        _debouncer.Trigger();
+                    _positions[s] = now;
+                }
             }
         }
         catch { /* 时间轴竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内） */ }

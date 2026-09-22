@@ -230,4 +230,55 @@ public class SegmentGateTests
         Assert.Equal(SegmentState.Listening, g.State);
         Assert.False(g.ConsumeSegmentStart());
     }
+
+    [Fact]
+    public void BoundaryEvent_FromArmed_SkipsOnsetConfirm()
+    {
+        // 设计 §3.1「任意状态均不经 Armed 直接触发 Active」：边界事件豁免 400ms 起始确认，
+        // 单拍即开段（喂静音是更严口径：不需“恢复有声”条件）
+        var g = NewGate(gapSec: 1.0);
+        Run(g, Loud, 6.0);
+        Run(g, Quiet, 1.5);
+        Assert.Equal(SegmentState.Armed, g.State);
+        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
+        g.Tick(Quiet);
+        Assert.Equal(SegmentState.Active, g.State);
+        Assert.True(g.ConsumeSegmentStart());
+    }
+
+    [Fact]
+    public void DisabledSmtcSource_FiltersOnlySmtc()
+    {
+        // 按来源过滤的区分性锚：UseSmtc 只关②、不得串门到③
+        var g = NewGate();
+        g.Options.UseSmtc = false;
+        Run(g, Loud, 6.0);
+        Assert.Equal(SegmentState.Frozen, g.State);
+        g.NotifyBoundary(SegmentBoundarySource.Smtc);
+        g.Tick(Loud);
+        Assert.Equal(SegmentState.Frozen, g.State);    // ②被关：忽略
+        Assert.False(g.ConsumeSegmentStart());
+        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
+        g.Tick(Loud);
+        Assert.Equal(SegmentState.Active, g.State);    // ③仍开：照常开新段
+        Assert.True(g.ConsumeSegmentStart());
+    }
+
+    [Fact]
+    public void DisabledSessionEventsSource_FiltersOnlyAudioSession()
+    {
+        // 对称锚：UseSessionEvents 只关③、不得串门到②
+        var g = NewGate();
+        g.Options.UseSessionEvents = false;
+        Run(g, Loud, 6.0);
+        Assert.Equal(SegmentState.Frozen, g.State);
+        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
+        g.Tick(Loud);
+        Assert.Equal(SegmentState.Frozen, g.State);    // ③被关：忽略
+        Assert.False(g.ConsumeSegmentStart());
+        g.NotifyBoundary(SegmentBoundarySource.Smtc);
+        g.Tick(Loud);
+        Assert.Equal(SegmentState.Active, g.State);    // ②仍开：照常开新段
+        Assert.True(g.ConsumeSegmentStart());
+    }
 }

@@ -51,7 +51,10 @@ public sealed class BoundaryDebouncer : IDisposable
             }
             return;
         }
-        _fire();
+        // _fire() 是订阅者回调，异常同样不得逃出线程池回调（未处理异常会直接终止进程）：
+        // 吞掉保进程存活，边界信号本就尽力而为（丢一次代价有界，见类注）
+        try { _fire(); }
+        catch { /* 订阅者异常吞掉：宁丢一次边界，不把全进程陪葬 */ }
     }
 
     public void Dispose() => _timer.Dispose();
@@ -62,7 +65,7 @@ public sealed class BoundaryDebouncer : IDisposable
 public static class SmtcHeuristics
 {
     /// 时间轴 5s 门槛（基线/回跳两处共用此常量，勿再内联魔法值）：
-    /// 基线口径「≥ 门槛」、回跳口径「> 门槛」（恰好 5s 不算），双口径有意不对称，
+    /// 基线口径「≥ 门槛」、回跳口径「> 门槛」（恰好 5s 不算），口径固定于此，
     /// 边界由 BoundaryDebouncerTests 的边界/反例行钉死。
     private static readonly TimeSpan JumpThreshold = TimeSpan.FromSeconds(5);
 

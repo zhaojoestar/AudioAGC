@@ -11,14 +11,22 @@ public sealed class SmtcSegmentSource : IDisposable
 {
     private readonly IAgcLogger _log;
     private readonly BoundaryDebouncer _debouncer;
+    // 两字典被三条并发事件路径（会话变更/元数据/时间轴）读写，成对共 _sync 一锁整体互斥：
+    // Dictionary 并发写是结构性损坏（撕裂桶位、桶链成环挂死），不是丢更新类良性竞态——
+    // 「媒体 App 边播边关」时 Remove 与迟到事件的再插入正好交错，catch 只吞异常修不了集合状态
+    private readonly object _sync = new();
     private readonly Dictionary<GlobalSystemMediaTransportControlsSession, string> _titles = new();
     private readonly Dictionary<GlobalSystemMediaTransportControlsSession, TimeSpan> _positions = new();
+    // Attach 过的会话留档：Dispose 时逐一退订（只清字典覆盖不到 Dispose 时仍存活的会话）
+    private readonly List<GlobalSystemMediaTransportControlsSession> _attached = new();
     private GlobalSystemMediaTransportControlsSessionManager? _mgr;
 
     public event Action? BoundaryDetected;
 
     public bool Available { get; private set; }
 
+    // 须在消息循环启动前构造（接线于 Application.Run 之前），勿移入 UI 事件：下方
+    // GetAwaiter().GetResult() 同步阻塞，消息循环运行中的 STA 线程上等 WinRT 异步有封锁死锁风险
     public SmtcSegmentSource(IAgcLogger log)
     {
         _log = log;
@@ -46,24 +54,33 @@ public sealed class SmtcSegmentSource : IDisposable
         {
             var live = sender.GetSessions().ToList();
             var liveSet = live.ToHashSet();
-            foreach (var stale in _titles.Keys.Where(k => !liveSet.Contains(k)).ToList())
+            lock (_sync)
             {
-                _titles.Remove(stale);
-                _positions.Remove(stale);
+                foreach (var stale in _titles.Keys.Where(k => !liveSet.Contains(k)).ToList())
+                {
+                    _titles.Remove(stale);
+                    _positions.Remove(stale);
+                }
+                foreach (var s in live)
+                    if (!_titles.ContainsKey(s)) { Attach(s); _debouncer.Trigger(); }   // 新会话出现 = 新媒体源
             }
-            foreach (var s in live)
-                if (!_titles.ContainsKey(s)) { Attach(s); _debouncer.Trigger(); }   // 新会话出现 = 新媒体源
         }
-        catch { /* 会话枚举竞态可忽略 */ }
+        catch { /* 会话枚举竞态可忽略（吞异常但不修复集合状态，故增删在 _sync 锁内） */ }
     }
 
-    // 消失的会话其事件订阅随对象生命周期自然失效，不显式退订（自用工具，泄漏面可忽略）
+    // 已消失会话不主动退订（自用工具，泄漏面可忽略）；但 Dispose 时逐一退订 Attach 过的会话，
+    // 否则存活会话的事件订阅会反向续命本对象、Dispose 后事件流继续 Trigger() 违反
+    // BoundaryDebouncer「Dispose 后不得再调用 Trigger()」契约
     private void Attach(GlobalSystemMediaTransportControlsSession s)
     {
-        _titles[s] = "";
-        _positions[s] = TimeSpan.Zero;
-        s.MediaPropertiesChanged += OnMediaPropertiesChanged;
-        s.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
+        lock (_sync)
+        {
+            _titles[s] = "";
+            _positions[s] = TimeSpan.Zero;
+            _attached.Add(s);
+            s.MediaPropertiesChanged += OnMediaPropertiesChanged;
+            s.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
+        }
     }
 
     private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession s,
@@ -75,11 +92,15 @@ public sealed class SmtcSegmentSource : IDisposable
         {
             var props = await s.TryGetMediaPropertiesAsync();
             string title = props.Title ?? "";
-            if (_titles.TryGetValue(s, out var last) && SmtcHeuristics.IsTitleChange(last, title))
-                _debouncer.Trigger();
-            _titles[s] = title;
+            lock (_sync)
+            {
+                if (_titles.TryGetValue(s, out var last) && SmtcHeuristics.IsTitleChange(last, title))
+                    _debouncer.Trigger();
+                _titles[s] = title;
+            }
         }
-        catch { /* 元数据竞态可忽略 */ }
+        catch { /* 元数据竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内）；已知残余：
+                   两次请求完成序不保可能后写陈旧标题，1s 防抖 + 设计 §6 误报代价封顶，留待真机留意 */ }
     }
 
     private void OnTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession s,
@@ -88,16 +109,28 @@ public sealed class SmtcSegmentSource : IDisposable
         try
         {
             var now = s.GetTimelineProperties().Position;
-            if (_positions.TryGetValue(s, out var last) && SmtcHeuristics.IsPositionJumpBack(last, now))
-                _debouncer.Trigger();
-            _positions[s] = now;
+            lock (_sync)
+            {
+                if (_positions.TryGetValue(s, out var last) && SmtcHeuristics.IsPositionJumpBack(last, now))
+                    _debouncer.Trigger();
+                _positions[s] = now;
+            }
         }
-        catch { /* 时间轴竞态可忽略 */ }
+        catch { /* 时间轴竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内） */ }
     }
 
     public void Dispose()
     {
         if (_mgr != null) _mgr.SessionsChanged -= OnSessionsChanged;
+        lock (_sync)
+        {
+            foreach (var s in _attached)
+            {
+                s.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                s.TimelinePropertiesChanged -= OnTimelinePropertiesChanged;
+            }
+            _attached.Clear();
+        }
         _debouncer.Dispose();
     }
 }

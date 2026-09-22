@@ -994,7 +994,7 @@ public sealed class BoundaryDebouncer : IDisposable
 public static class SmtcHeuristics
 {
     /// 时间轴 5s 门槛（基线/回跳两处共用此常量，勿再内联魔法值）：
-    /// 基线口径「≥ 门槛」、回跳口径「> 门槛」（恰好 5s 不算），双口径有意不对称，
+    /// 基线口径「≥ 门槛」、回跳口径「> 门槛」（恰好 5s 不算），口径固定于此，
     /// 边界由 BoundaryDebouncerTests 的边界/反例行钉死。
     private static readonly TimeSpan JumpThreshold = TimeSpan.FromSeconds(5);
 
@@ -1068,14 +1068,22 @@ public sealed class SmtcSegmentSource : IDisposable
 {
     private readonly IAgcLogger _log;
     private readonly BoundaryDebouncer _debouncer;
+    // 两字典被三条并发事件路径（会话变更/元数据/时间轴）读写，成对共 _sync 一锁整体互斥：
+    // Dictionary 并发写是结构性损坏（撕裂桶位、桶链成环挂死），不是丢更新类良性竞态——
+    // 「媒体 App 边播边关」时 Remove 与迟到事件的再插入正好交错，catch 只吞异常修不了集合状态
+    private readonly object _sync = new();
     private readonly Dictionary<GlobalSystemMediaTransportControlsSession, string> _titles = new();
     private readonly Dictionary<GlobalSystemMediaTransportControlsSession, TimeSpan> _positions = new();
+    // Attach 过的会话留档：Dispose 时逐一退订（只清字典覆盖不到 Dispose 时仍存活的会话）
+    private readonly List<GlobalSystemMediaTransportControlsSession> _attached = new();
     private GlobalSystemMediaTransportControlsSessionManager? _mgr;
 
     public event Action? BoundaryDetected;
 
     public bool Available { get; private set; }
 
+    // 须在消息循环启动前构造（接线于 Application.Run 之前），勿移入 UI 事件：下方
+    // GetAwaiter().GetResult() 同步阻塞，消息循环运行中的 STA 线程上等 WinRT 异步有封锁死锁风险
     public SmtcSegmentSource(IAgcLogger log)
     {
         _log = log;
@@ -1103,24 +1111,33 @@ public sealed class SmtcSegmentSource : IDisposable
         {
             var live = sender.GetSessions().ToList();
             var liveSet = live.ToHashSet();
-            foreach (var stale in _titles.Keys.Where(k => !liveSet.Contains(k)).ToList())
+            lock (_sync)
             {
-                _titles.Remove(stale);
-                _positions.Remove(stale);
+                foreach (var stale in _titles.Keys.Where(k => !liveSet.Contains(k)).ToList())
+                {
+                    _titles.Remove(stale);
+                    _positions.Remove(stale);
+                }
+                foreach (var s in live)
+                    if (!_titles.ContainsKey(s)) { Attach(s); _debouncer.Trigger(); }   // 新会话出现 = 新媒体源
             }
-            foreach (var s in live)
-                if (!_titles.ContainsKey(s)) { Attach(s); _debouncer.Trigger(); }   // 新会话出现 = 新媒体源
         }
-        catch { /* 会话枚举竞态可忽略 */ }
+        catch { /* 会话枚举竞态可忽略（吞异常但不修复集合状态，故增删在 _sync 锁内） */ }
     }
 
-    // 消失的会话其事件订阅随对象生命周期自然失效，不显式退订（自用工具，泄漏面可忽略）
+    // 已消失会话不主动退订（自用工具，泄漏面可忽略）；但 Dispose 时逐一退订 Attach 过的会话，
+    // 否则存活会话的事件订阅会反向续命本对象、Dispose 后事件流继续 Trigger() 违反
+    // BoundaryDebouncer「Dispose 后不得再调用 Trigger()」契约
     private void Attach(GlobalSystemMediaTransportControlsSession s)
     {
-        _titles[s] = "";
-        _positions[s] = TimeSpan.Zero;
-        s.MediaPropertiesChanged += OnMediaPropertiesChanged;
-        s.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
+        lock (_sync)
+        {
+            _titles[s] = "";
+            _positions[s] = TimeSpan.Zero;
+            _attached.Add(s);
+            s.MediaPropertiesChanged += OnMediaPropertiesChanged;
+            s.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
+        }
     }
 
     private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession s,
@@ -1132,29 +1149,45 @@ public sealed class SmtcSegmentSource : IDisposable
         {
             var props = await s.TryGetMediaPropertiesAsync();
             string title = props.Title ?? "";
-            if (_titles.TryGetValue(s, out var last) && SmtcHeuristics.IsTitleChange(last, title))
-                _debouncer.Trigger();
-            _titles[s] = title;
+            lock (_sync)
+            {
+                if (_titles.TryGetValue(s, out var last) && SmtcHeuristics.IsTitleChange(last, title))
+                    _debouncer.Trigger();
+                _titles[s] = title;
+            }
         }
-        catch { /* 元数据竞态可忽略 */ }
+        catch { /* 元数据竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内）；已知残余：
+                   两次请求完成序不保可能后写陈旧标题，1s 防抖 + 设计 §6 误报代价封顶，留待真机留意 */ }
     }
 
     private void OnTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession s,
-        GlobalSystemMediaTransportControlsSessionTimelinePropertiesChangedEventArgs e)
+        TimelinePropertiesChangedEventArgs e)
     {
         try
         {
             var now = s.GetTimelineProperties().Position;
-            if (_positions.TryGetValue(s, out var last) && SmtcHeuristics.IsPositionJumpBack(last, now))
-                _debouncer.Trigger();
-            _positions[s] = now;
+            lock (_sync)
+            {
+                if (_positions.TryGetValue(s, out var last) && SmtcHeuristics.IsPositionJumpBack(last, now))
+                    _debouncer.Trigger();
+                _positions[s] = now;
+            }
         }
-        catch { /* 时间轴竞态可忽略 */ }
+        catch { /* 时间轴竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内） */ }
     }
 
     public void Dispose()
     {
         if (_mgr != null) _mgr.SessionsChanged -= OnSessionsChanged;
+        lock (_sync)
+        {
+            foreach (var s in _attached)
+            {
+                s.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                s.TimelinePropertiesChanged -= OnTimelinePropertiesChanged;
+            }
+            _attached.Clear();
+        }
         _debouncer.Dispose();
     }
 }
@@ -1171,6 +1204,8 @@ Expected: Build succeeded
 git add src/Agc/Agc.csproj tests/Agc.Tests/Agc.Tests.csproj src/Agc/Audio/SmtcSegmentSource.cs
 git commit -m "feat: SMTC 媒体切换信号源（②）+ TFM 升级解锁 WinRT"
 ```
+
+> 注（2026-09-22 质量审查回写）：上方代码块已含审查修复——两字典并发读写收进 `_sync` 单锁（`Dictionary` 结构性并发修改不可兜底，catch 只吞异常不修集合状态）、Attach 过的会话留档并在 Dispose 逐一退订（「Dispose 后不得再 Trigger」名实相符）、构造须在消息循环启动前的注释钉死（同步阻塞勿移入 UI 事件）、时间轴事件参数用短名 `TimelinePropertiesChangedEventArgs`（上方旧名 `GlobalSystemMediaTransportControlsSessionTimelinePropertiesChangedEventArgs` 编不过 CS0246，实名以 WinRT 投影为准）。另：Task 6 代码块中 SmtcHeuristics 门槛注释措辞（「双口径有意不对称」→「口径固定于此」）已同步；Task 10 Step 4 真机清单已补「播放中关闭媒体 App 再重开/连续快速切歌」用例（压 remove/re-insert 竞态与元数据乱序完成窗口）。元数据两次请求完成序不保的后写陈旧标题残余未修（1s 防抖 + 设计 §6 误报代价封顶），留待真机留意。
 
 ---
 
@@ -1624,6 +1659,7 @@ Expected: 发布成功（含 WinRT 投影不缺依赖）
 6. 播放中来微信/系统通知 → 评估 ③ 的打扰程度，决定是否默认关闭；
 7. 设置中关闭「分段调音」→ 与旧版实时模式 A/B 对比（应逐条一致）；
 8. 设置保存后立即生效，无需重启。
+9. 播放中直接关闭媒体 App 再重开、连续快速切歌 → 针对性压 SMTC 会话 remove/re-insert 竞态窗口与元数据乱序完成（Task 7 审查修复的残余暴露面），确认无漏报/误报累积。
 
 - [ ] **Step 5: 提交**
 

@@ -79,7 +79,7 @@ public sealed class GainController
     /// 不 windup，过冲≈速率×窗滞（≤12 LU）也由 PeakLimiter 兜底。
     public (double TargetDb, double MaxRateDbPerSec) Update(
         double momentaryLufs, double shortTermLufs, double integratedLufs,
-        double actualGainDb, double elapsedSeconds)
+        double actualGainDb, double elapsedSeconds, bool frozenHold = false)
     {
         double diff;
         double rate = _o.SlowRateDbPerSec;
@@ -93,6 +93,12 @@ public sealed class GainController
             _lastTargetLufs = _o.TargetLufs;
             _transitionUntil = elapsedSeconds + TransitionSec;
         }
+
+        // 分段模式冻结期：目标锁死在当前实际增益、速率 0（内容响度波动不驱动增益）。
+        // 唯一例外：用户目标变化（拖系统音量）后的快速跟随窗口内照常调整——用户指令必须
+        // 跟手；窗口到期自动重新冻结。
+        if (frozenHold && elapsedSeconds >= _transitionUntil)
+            return (current, 0.0);
 
         // 静音：连续 < -70 LUFS 持续 10s → 保持当前增益（零速率），并标记集成窗口重置
         // （NaN 与 -Inf 的处理：NaN < -70 为 false → 视为非静音；-Inf < -70 为 true → 静音）

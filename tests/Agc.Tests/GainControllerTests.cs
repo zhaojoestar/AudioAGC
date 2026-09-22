@@ -207,4 +207,31 @@ public class GainControllerTests
             c.Update(-32, -32, -32, 0.0, 60 + (t + 1) * 0.1);
         Assert.True(c.AtPositiveClamp);
     }
+
+    [Fact]
+    public void FrozenHold_LocksTargetAtActualGain()
+    {
+        var c = New();
+        // 内容很响（实时模式会压低 6 dB），但冻结：目标锁死在实际增益、速率为 0
+        var (target, rate) = c.Update(-10, -10, -10, 2.0, 100.0, frozenHold: true);
+        Assert.Equal(2.0, target, 3);
+        Assert.Equal(0.0, rate, 3);
+    }
+
+    [Fact]
+    public void FrozenHold_LiftsDuringUserTargetChange_ThenRefreezes()
+    {
+        var c = New();
+        var (t1, r1) = c.Update(-16, -16, -16, 5.0, 100.0, frozenHold: true);
+        Assert.Equal(5.0, t1, 3);
+        Assert.Equal(0.0, r1, 3);
+
+        c.SetTargetLufs(-20);                          // 用户拖系统音量
+        var (_, r2) = c.Update(-16, -16, -16, 5.0, 100.1, frozenHold: true);
+        Assert.Equal(8.0, r2, 3);                      // 解冻：快速跟随（TransitionRateDbPerSec）
+
+        var (t3, r3) = c.Update(-16, -16, -16, 5.0, 106.0, frozenHold: true);
+        Assert.Equal(5.0, t3, 3);                      // 5s 跟随窗口后重新冻结
+        Assert.Equal(0.0, r3, 3);
+    }
 }

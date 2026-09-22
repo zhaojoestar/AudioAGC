@@ -47,6 +47,8 @@ public sealed class SessionSegmentSource : IDisposable
     private readonly object _lock = new();
     private readonly System.Threading.Timer _timer;
     private NAudio.CoreAudioApi.AudioSessionManager? _mgr;
+    private bool _faulted;                              // 故障记忆：只在「正常→故障」转换记一条日志
+    private volatile bool _disposed;
 
     public event Action? BoundaryDetected;
 
@@ -56,7 +58,7 @@ public sealed class SessionSegmentSource : IDisposable
         _log = log;
         _devices.DevicesChanged += OnDevicesChanged;
         _timer = new System.Threading.Timer(_ => Poll(), null, pollMs, pollMs);
-        _log.Info("session-watcher: started (200ms poll on CABLE Input)");
+        _log.Info("session-watcher: started (" + pollMs + "ms poll on CABLE Input)");
     }
 
     /// 设备变更后丢弃缓存的会话管理器（陈旧 COM 句柄），下轮重建
@@ -82,18 +84,36 @@ public sealed class SessionSegmentSource : IDisposable
                         s.State == AudioSessionState.AudioSessionStateActive));
                 }
                 boundary = _tracker.Observe(snapshot);
+                _faulted = false;                           // 恢复正常：允许下次故障再记一条
             }
-            catch
+            catch (Exception ex)
             {
                 _mgr = null;                                    // 陈旧 COM 句柄：丢弃缓存，下轮重建
+                // 故障可观测性只记「正常→故障」状态转换一条，不每次 catch 都记：
+                // COM 持续坏时 200ms 一条会刷爆日志，一条异常细节足够定位
+                if (!_faulted)
+                {
+                    _faulted = true;
+                    _log.Warning("session-watcher: session enumeration failed (" + ex.Message
+                        + "); cached session manager discarded, rebuilding next poll");
+                }
                 return;
             }
         }
-        if (boundary) BoundaryDetected?.Invoke();
+        // 派发前检查 _disposed：Timer.Dispose 不排干在途回调，Dispose 后不得再驱动下游
+        //（同 SmtcSegmentSource 的关停契约）。
+        // 订阅者回调异常也不得逃出线程池 Timer 回调（未处理异常会直接终止进程）：
+        // 吞掉保进程存活，边界信号尽力而为，宁丢一次边界（同 BoundaryDebouncer）
+        if (boundary && !_disposed)
+        {
+            try { BoundaryDetected?.Invoke(); }
+            catch { /* 订阅者异常吞掉：宁丢一次边界，不把全进程陪葬 */ }
+        }
     }
 
     public void Dispose()
     {
+        _disposed = true;                           // 先立标志再停 Timer：在途回调见标志即不再派发
         _timer.Dispose();
         _devices.DevicesChanged -= OnDevicesChanged;
     }

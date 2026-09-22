@@ -28,6 +28,16 @@ public class BoundaryDebouncerTests
     }
 
     [Fact]
+    public void Constructor_RejectsNegativeWindow()
+    {
+        // 负窗口构造即拒绝（错误在现场报出），含 -1ms（Timer 语义为 Infinite，永不触发）
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new BoundaryDebouncer(TimeSpan.FromMilliseconds(-2), () => { }));
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new BoundaryDebouncer(Timeout.InfiniteTimeSpan, () => { }));
+    }
+
+    [Fact]
     public async Task SeparateBursts_FireTwice()
     {
         int fired = 0;

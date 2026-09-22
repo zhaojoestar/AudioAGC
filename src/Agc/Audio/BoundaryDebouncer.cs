@@ -18,6 +18,9 @@ public sealed class BoundaryDebouncer : IDisposable
 
     public BoundaryDebouncer(TimeSpan window, Action fire)
     {
+        // 构造即校验负窗口：否则错误推迟到首次 Trigger 的 Timer.Change 才抛，现场远离原因
+        //（-1ms 更是被当作 Infinite 静默永不触发）——含 Timeout.InfiniteTimeSpan 一律拒绝
+        ArgumentOutOfRangeException.ThrowIfNegative(window.Ticks, nameof(window));
         _window = window;
         _fire = fire;
         _timer = new System.Threading.Timer(_ => OnWindowElapsed(), null,

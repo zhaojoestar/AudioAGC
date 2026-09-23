@@ -44,6 +44,13 @@ internal static class Program
         var pipeline = new Pipeline(meter, controller, smoother, limiter, gate);
 
         var logger = config.LoggingEnabled ? log : (IAgcLogger)new NullLogger();
+        // 启动自愈：TFM / 输出目录变更后注册表自启项会指向旧 exe（且不再有人改写它），此处纠偏。
+        // 停用自启时严格不碰注册表；失败只记日志，不拦启动。
+        var reconcile = Autostart.Reconcile(config.Autostart, Environment.ProcessPath, new RegistryAutostartStore());
+        if (reconcile == AutostartReconcileResult.Repointed)
+            logger.Info($"autostart: repointed to \"{Environment.ProcessPath}\"");
+        else if (reconcile == AutostartReconcileResult.Failed)
+            logger.Warning("autostart: repoint failed (registry read/write error)");
         // 目标响度跟随系统音量（任务栏/音量键）：启动时推当前音量 → 目标响度与静音
         var volumeBinding = new SystemVolumeBinding(devices, pipeline, logger, config.TargetLufs);
         volumeBinding.Start();

@@ -91,7 +91,8 @@ public static class Autostart
 | 值为 `null` / 仅空白 | `Repointed` | 写入当前路径 |
 | 去引号去空白后与当前路径相等（`OrdinalIgnoreCase`） | `Unchanged` | 无 |
 | 与当前路径不同 | `Repointed` | 写入当前路径 |
-| 写入抛异常 | `Failed` | 无（异常被吞掉） |
+| `currentExePath` 为 `null` / 仅空白 | `Failed` | 无（宁可不改，也不写入空路径） |
+| 读取或写入抛异常 | `Failed` | 无（异常被吞掉） |
 
 写入格式与现状一致：`"<全路径>"`（含引号），值类型 `REG_SZ`。路径比较**只做**去引号、去首尾空白、忽略大小写——不做完整规范化。
 
@@ -110,7 +111,6 @@ else if (reconcile == AutostartReconcileResult.Failed)
 `RunFirstRunGuide`（`TrayApp.cs:118`）与设置保存（`SettingsWindow.cs:230`）不变：首启时 `config.Autostart` 默认为 `false`，`Reconcile` 返回 `SkippedDisabled` 后由向导按用户选择写入正确路径。
 
 ### 4.4 附带修复：测试中写死 TFM 路径
-
 `StartupSubsystemTests.LocateDebugBuildOutput` 改为使用测试输出目录中的 `Agc.exe`：
 
 ```csharp
@@ -119,14 +119,20 @@ return Path.Combine(AppContext.BaseDirectory, "Agc.exe");
 
 理由：测试项目已 `ProjectReference` 主工程，构建时会把 `Agc.exe` 复制到测试输出目录；该副本与主输出同源（实测 PE Subsystem = 2，且为当前构建），既保持"验证构建产物子系统"的意图，又不再写死 TFM、不再依赖旧产物。原"向上找 `AGC.sln`"的兜底逻辑随之删除。
 
+### 4.5 局限：自愈的触发时机
+
+自愈逻辑在当前 exe 内部，**只有当前 exe 被拉起时才会执行**。若注册表项指向的旧 exe 仍在磁盘上，登录时 Windows 拉起的是旧 exe——它不含自愈逻辑，于是条目不会被纠正；必须等新版被手动启动一次（或旧目录被清理后自启失败引起注意），条目才会被修好。
+
+因此本方案的准确表述是：**一旦新二进制运行过，条目就被纠正并保持正确**（含此后每次变更后的首次手动启动）。它无法在"旧二进制仍可被拉起"的局面下自愈，那个窗口只有把自启指向稳定安装位置（§3 方案 C，本轮未做）才能彻底消除。
+
 ## 5. 验证方法
 
 | 验证项 | 方法 | 通过标准 |
 |---|---|---|
-| 决策规则 | 新增 `AutostartReconcileTests`（内存假存储，6 例：禁用 / 值缺失 / 仅大小写差异 / 仅引号差异 / 路径不同 / 写入抛异常） | 全部通过 |
+| 决策规则 | 新增 `AutostartReconcileTests`（内存假存储，10 例：禁用 / 值缺失、空串、纯空白 / 仅大小写差异 / 仅引号与空白差异 / 路径不同 / 写入抛异常 / 读取抛异常 / 当前路径为空白） | 全部通过 |
 | 无回归 | `dotnet test AGC.sln`（基线：118 通过） | 全部通过 |
 | 测试不再依赖旧产物 | 删除 `bin\Debug\net8.0-windows\` 后重跑 `StartupSubsystemTests` | 仍通过 |
-| 真机自愈生效 | 故意把注册表写成旧路径 → 启动新版 AGC → 读 `agc.log` 与注册表 | 日志出现 `autostart: repointed …`，注册表为当前路径 |
+| 真机自愈生效 | 故意把注册表写成旧路径 → **手动**启动新版 AGC（即 §4.5 可覆盖的场景）→ 读 `agc.log` 与注册表 | 日志出现 `autostart: repointed …`，注册表为当前路径 |
 | 幂等 | 再次启动 AGC | 无 `repointed` 行（`Unchanged`） |
 | 引擎不受影响 | 读 `agc.log` 尾部 | 出现 `engine running: CABLE Output … → …` |
 

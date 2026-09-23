@@ -15,7 +15,7 @@ public sealed class StartupSubsystemTests
     [Fact]
     public void BuildOutput_IsGuiSubsystem_SoLogonAutostartShowsNoConsoleWindow()
     {
-        string exe = LocateDebugBuildOutput();
+        string exe = LocateBuildOutput();
         Assert.True(File.Exists(exe),
             $"未找到构建产物：{exe}（dotnet test 会先构建 Agc.csproj，该文件应存在）");
 
@@ -33,16 +33,12 @@ public sealed class StartupSubsystemTests
         _ => "未知"
     };
 
-    /// <summary>从测试输出目录向上找到含 AGC.sln 的仓库根，再定位 Debug 构建的 Agc.exe。</summary>
-    private static string LocateDebugBuildOutput()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "AGC.sln")))
-            dir = dir.Parent;
-
-        Assert.True(dir != null, "未能从 " + AppContext.BaseDirectory + " 向上找到 AGC.sln");
-        return Path.Combine(dir!.FullName, "src", "Agc", "bin", "Debug", "net8.0-windows", "Agc.exe");
-    }
+    /// <summary>
+    /// 取测试输出目录里随 ProjectReference 复制过来的 Agc.exe。
+    /// 不写死 TFM 路径：TFM 一变（如 net8.0-windows → net8.0-windows10.0.19041.0）旧路径就失效，
+    /// 而残留的旧产物还会让本测试假绿，直到有人 clean。
+    /// </summary>
+    private static string LocateBuildOutput() => Path.Combine(AppContext.BaseDirectory, "Agc.exe");
 
     /// <summary>读 PE32+ 可选头 0x44 偏移处的 Subsystem 字段（PE 头以 e_lfanew 指向 PE 签名）。</summary>
     private static ushort ReadPeSubsystem(byte[] pe)

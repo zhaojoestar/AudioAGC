@@ -338,4 +338,45 @@ public class PipelineTests
         PumpSound(pipe, 8.0);
         Assert.Equal(SegmentState.Listening, pipe.Snapshot().SegmentState);
     }
+
+    private static double CalibrateAmp(double wantLufs)
+    {
+        var meter = new LoudnessMeter(new KWeighting());
+        var tone = TestAudio.Sine(1000, Fs, 1.0, 1.0);
+        var left = (float[])tone.Clone();
+        var right = (float[])tone.Clone();
+        meter.Process(new[] { left, right }, tone.Length);
+        double got = meter.MomentaryLUFS;
+        Assert.True(double.IsFinite(got), $"calibration got {got}");
+        return Math.Pow(10, (wantLufs - got) / 20);
+    }
+
+    [Fact]
+    public void SegmentMode_QuietContent_ContinuesBoostingBeyondHeadWindow()
+    {
+        var meter = new LoudnessMeter(new KWeighting());
+        var controller = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var pipe = new Pipeline(meter, controller, new GainSmoother(Fs), new PeakLimiter(Fs),
+            new SegmentGate(new SegmentGateOptions()));
+        PumpTone(pipe, CalibrateAmp(-65.0), 15.0);
+        var snap = pipe.Snapshot();
+        Assert.True(snap.GainDb > 20.0,
+            $"默认分段模式下极轻内容应继续提升，实际 gain={snap.GainDb:F1}");
+    }
+
+    [Fact]
+    public void QuietToLoudStep_TriggersFastSafetyDown()
+    {
+        var meter = new LoudnessMeter(new KWeighting());
+        var controller = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var pipe = new Pipeline(meter, controller, new GainSmoother(Fs), new PeakLimiter(Fs),
+            new SegmentGate(new SegmentGateOptions { Enabled = false }));
+        PumpTone(pipe, CalibrateAmp(-65.0), 12.0);
+        var before = pipe.Snapshot();
+        Assert.True(before.GainDb > 15.0, $"安静段应已积累增益，实际 {before.GainDb:F1}");
+        PumpTone(pipe, CalibrateAmp(-6.0), 2.0);
+        var after = pipe.Snapshot();
+        Assert.True(after.GainDb < before.GainDb - 15.0,
+            $"极轻→极响应快速回压，before={before.GainDb:F1}, after={after.GainDb:F1}");
+    }
 }

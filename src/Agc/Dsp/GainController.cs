@@ -20,6 +20,10 @@ public sealed class GainControllerOptions
     public double PreheatClampDb = 6.0;
     public double SilenceLufs = -70.0;
     public double SilenceResetSec = 10.0;
+    /// 瞬时输出超过目标该 dB 数时触发安全下行（快速降增益）。
+    public double SafetyDownOverDb = 12.0;
+    /// 安全下行速率（dB/s）。
+    public double SafetyDownRateDbPerSec = 20.0;
 }
 
 public sealed class GainController
@@ -70,13 +74,32 @@ public sealed class GainController
         double rate = _o.SlowRateDbPerSec;
         double current = double.IsFinite(actualGainDb) ? actualGainDb : _currentTargetDb;
 
-        // 分段模式冻结期：目标锁死在当前实际增益、速率 0（内容响度波动不驱动增益）。
-        if (frozenHold)
-            return (current, 0.0);
+        // 安全快速下行：极轻内容积累高增益后源突然变响时，按 400ms 瞬时响度立刻回压；
+        // 优先于分段冻结/预热/常规三层，避免限幅器长时间顶在 -1 dBFS。
+        if (double.IsFinite(momentaryLufs) &&
+            momentaryLufs - _o.TargetLufs > _o.SafetyDownOverDb)
+        {
+            double safeTarget = Math.Max(current + (_o.TargetLufs - momentaryLufs), _o.MinGainDb);
+            return (safeTarget, _o.SafetyDownRateDbPerSec);
+        }
 
-        // 静音：连续 < -70 LUFS 持续 10s → 保持当前增益（零速率），并标记集成窗口重置
+        // 分段模式冻结期：短时动态保持；但长期集成响度离目标 >3 LU 时仍允许校正基线，
+        // 否则默认分段模式下极轻内容会被段头 5s/10 dB 限制卡住，永远到不了目标。
+        if (frozenHold)
+        {
+            bool baselineFar = double.IsFinite(integratedLufs) &&
+                               Math.Abs(_o.TargetLufs - integratedLufs) > _o.MidToleranceLu;
+            if (!baselineFar)
+                return (current, 0.0);
+        }
+
+        // 静音：源电平估计连续 < -70 LUFS 持续 10s → 保持当前增益（零速率），并标记集成窗口重置
         // （NaN 与 -Inf 的处理：NaN < -70 为 false → 视为非静音；-Inf < -70 为 true → 静音）
-        bool silent = momentaryLufs < _o.SilenceLufs;
+        // 源估算 = 增益后测量 − AGC 实际增益，防止高增益建立后继续放大近静音源。
+        double sourceLufs = double.IsFinite(momentaryLufs) && double.IsFinite(current)
+            ? momentaryLufs - current
+            : momentaryLufs;
+        bool silent = sourceLufs < _o.SilenceLufs;
         if (silent)
         {
             _silenceSeconds += _tickPeriod;

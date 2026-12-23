@@ -191,8 +191,8 @@ public class GainControllerTests
     public void FrozenHold_LocksTargetAtActualGain()
     {
         var c = New();
-        // 内容很响（实时模式会压低 6 dB），但冻结：目标锁死在实际增益、速率为 0
-        var (target, rate) = c.Update(-10, -10, -10, 2.0, 100.0, frozenHold: true);
+        // 短时内容很响（-10），但集成基准在目标 -16：短时波动仍被冻结，速率 0
+        var (target, rate) = c.Update(-10, -10, -16.0, 2.0, 100.0, frozenHold: true);
         Assert.Equal(2.0, target, 3);
         Assert.Equal(0.0, rate, 3);
     }
@@ -205,9 +205,46 @@ public class GainControllerTests
         Assert.Equal(5.0, t1, 3);
         Assert.Equal(0.0, r1, 3);
 
-        c.SetTargetLufs(-20);
+        c.SetTargetLufs(-17);
         var (t2, r2) = c.Update(-16, -16, -16, 5.0, 100.1, frozenHold: true);
         Assert.Equal(5.0, t2, 3);
         Assert.Equal(0.0, r2, 3);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LargeOutputOvershoot_UsesFastDownRate(bool frozen)
+    {
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (target, rate) = c.Update(38, 38, -16, 44.0, 60.0, frozenHold: frozen);
+        Assert.Equal(-10.0, target, 3);
+        Assert.Equal(20.0, rate, 3);
+    }
+
+    [Fact]
+    public void SmallOutputOvershoot_UsesNormalMidRate()
+    {
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (_, rate) = c.Update(-10, -10, -16, 0.0, 60.0);
+        Assert.Equal(2.0, rate, 3);
+    }
+
+    [Fact]
+    public void HighGain_SourceNearSilence_StillHolds()
+    {
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (target, rate) = c.Update(-36, -36, -36, 44.0, 60.0);
+        Assert.Equal(44.0, target, 3);
+        Assert.Equal(0.0, rate, 3);
+    }
+
+    [Fact]
+    public void FrozenHold_LiftsWhenIntegratedFarFromTarget()
+    {
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (target, rate) = c.Update(-46, -46, -46, 10.0, 60.0, frozenHold: true);
+        Assert.InRange(target, 39.9, 40.1);
+        Assert.Equal(2.0, rate, 3);
     }
 }

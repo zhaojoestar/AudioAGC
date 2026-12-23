@@ -162,42 +162,6 @@ public class GainControllerTests
     }
 
     [Fact]
-    public void UserTargetChange_FollowsQuickly()
-    {
-        // 场景：系统音量 20%→80%（VB-Cable 端点音量对输入端无衰减——实机探针测量 0.0 dB 变化），
-        // 目标从 -24.4 变为 -11.2。滑块的唯一作用通道是目标映射，闭环应快速跟随（≤2s），
-        // 而不是以中速层释放速率爬 13s（用户感知"拖了没区别"）。
-        var c = new GainController(new GainControllerOptions { TargetLufs = -24.4 });
-        const double input = -14.0;      // 输入稳定（相当于播放中间内容是恒定响度）
-        double gain = 0;
-        // 1) 收敛到 20% 稳态（输出 ≈ -24.4 → 增益 ≈ -10.4）
-        for (int t = 0; t < 500; t++)
-        {
-            double output = input + gain;
-            var (target, rate) = c.Update(output, output, output, gain, 60 + (t + 1) * 0.1);
-            gain = Math.Clamp(gain + Math.Clamp(target - gain, -rate * 0.1, rate * 0.1), -15, 15);
-        }
-        Assert.InRange(input + gain, -24.9, -23.9);
-
-        // 2) 用户拖到 80%：目标 -11.2 → 输出应在 ≤2s 内到达（±0.8 LU）
-        c.SetTargetLufs(-11.2);
-        double? convergedAt = null;
-        for (int t = 0; t < 100; t++)    // 最多 10s 守卫
-        {
-            double output = input + gain;
-            var (target, rate) = c.Update(output, output, output, gain, 60 + 50 + (t + 1) * 0.1);
-            gain = Math.Clamp(gain + Math.Clamp(target - gain, -rate * 0.1, rate * 0.1), -15, 15);
-            if (Math.Abs(input + gain - (-11.2)) < 0.8)
-            {
-                convergedAt = (t + 1) * 0.1;
-                break;
-            }
-        }
-        Assert.True(convergedAt.HasValue, "输出应在 10s 内到达新目标 -11.2（修复前以 1 dB/s 爬行，收不到）");
-        Assert.True(convergedAt <= 2.0, $"应 ≤2s 跟随目标变化，实际 {convergedAt:F1}s");
-    }
-
-    [Fact]
     public void PositiveClamp_SaturatesFlagsAfterFiveMinutes()
     {
         var c = New();
@@ -219,19 +183,16 @@ public class GainControllerTests
     }
 
     [Fact]
-    public void FrozenHold_LiftsDuringUserTargetChange_ThenRefreezes()
+    public void FrozenHold_StaysFrozen_AfterTargetChange()
     {
         var c = New();
         var (t1, r1) = c.Update(-16, -16, -16, 5.0, 100.0, frozenHold: true);
         Assert.Equal(5.0, t1, 3);
         Assert.Equal(0.0, r1, 3);
 
-        c.SetTargetLufs(-20);                          // 用户拖系统音量
-        var (_, r2) = c.Update(-16, -16, -16, 5.0, 100.1, frozenHold: true);
-        Assert.Equal(8.0, r2, 3);                      // 解冻：快速跟随（TransitionRateDbPerSec）
-
-        var (t3, r3) = c.Update(-16, -16, -16, 5.0, 106.0, frozenHold: true);
-        Assert.Equal(5.0, t3, 3);                      // 5s 跟随窗口后重新冻结
-        Assert.Equal(0.0, r3, 3);
+        c.SetTargetLufs(-20);
+        var (t2, r2) = c.Update(-16, -16, -16, 5.0, 100.1, frozenHold: true);
+        Assert.Equal(5.0, t2, 3);
+        Assert.Equal(0.0, r2, 3);
     }
 }

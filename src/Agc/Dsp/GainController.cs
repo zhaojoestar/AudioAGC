@@ -30,19 +30,11 @@ public sealed class GainController
     private double _currentTargetDb;
     private double _silenceSeconds, _jumpSeconds, _clampSeconds;
     private bool _silenceResetPending;
-    private double _lastTargetLufs;          // 最近一次生效目标（检测用户目标变化）
-    private double _transitionUntil = -1;    // 目标变化后的快速跟随窗口（秒）
-    private const double TransitionSec = 5.0;
-    /// 用户拖动音量（目标变化）的跟随速率上限：13 LU 的改变约 1.6s 到位（保持 ≤2s 的用户可感知要求）。
-    /// 实测物理极限：任何反馈速率 × 测量窗滞都得留余量；8 dB/s vs 3.2s 窗 → 过冲 ≤16 LU，
-    /// 但这是用户主动操作，未到位区间由 2 dB/s 释放收回，用户感知为"跟手"而非忽大忽小。
-    private const double TransitionRateDbPerSec = 8.0;
 
     public GainController(GainControllerOptions options, double tickPeriodSec = 0.1)
     {
         _o = options;
         _tickPeriod = tickPeriodSec;
-        _lastTargetLufs = options.TargetLufs;
     }
 
     // 注：计划原为 _clampSeconds >= _o.ClampNotifySec；3000 次累加 0.1s 因浮点误差得 299.9999999999997 < 300，
@@ -62,8 +54,6 @@ public sealed class GainController
         _currentTargetDb = 0;
         _silenceSeconds = 0; _jumpSeconds = 0; _clampSeconds = 0;
         _silenceResetPending = false;
-        _transitionUntil = -1;
-        _lastTargetLufs = _o.TargetLufs;
     }
 
     public void SetTargetLufs(double lufs) => _o.TargetLufs = Math.Clamp(lufs, -30, -8);
@@ -85,19 +75,8 @@ public sealed class GainController
         double rate = _o.SlowRateDbPerSec;
         double current = double.IsFinite(actualGainDb) ? actualGainDb : _currentTargetDb;
 
-        // 用户目标变化（拖动系统音量滑块 → SetTargetLufs 每次新值）：开一个快速跟随窗口。
-        // 实机证实 VB-Cable 端点音量对输入信号无衰减（探针差 0.0 dB），滑块唯一作用通道是
-        // 目标映射；若跟随速率仍被非对称 1 dB/s 释放限死，用户拖动就"没有区别"。
-        if (_o.TargetLufs != _lastTargetLufs)
-        {
-            _lastTargetLufs = _o.TargetLufs;
-            _transitionUntil = elapsedSeconds + TransitionSec;
-        }
-
         // 分段模式冻结期：目标锁死在当前实际增益、速率 0（内容响度波动不驱动增益）。
-        // 唯一例外：用户目标变化（拖系统音量）后的快速跟随窗口内照常调整——用户指令必须
-        // 跟手；窗口到期自动重新冻结。
-        if (frozenHold && elapsedSeconds >= _transitionUntil)
+        if (frozenHold)
             return (current, 0.0);
 
         // 静音：连续 < -70 LUFS 持续 10s → 保持当前增益（零速率），并标记集成窗口重置
@@ -134,15 +113,11 @@ public sealed class GainController
             return (current, rate);             // 尚无测量：维持现状
 
         // 中速层：|目标 − 短时| 超过 ±3 LU → 以短时为基准整体校正（覆盖而非叠加，防双计）。
-        // 用户拖音量（目标变化窗口内）不检查容差：误差是人为知情的（目标刚变），全程用快速率，
-        // 不然会剩最后 ±3 LU 落入慢层爬行（0.3 dB/s），用户感知"拖了没反应"。
-        bool inTransition = elapsedSeconds < _transitionUntil;
         if (double.IsFinite(shortTermLufs) &&
-            (inTransition || Math.Abs(_o.TargetLufs - shortTermLufs) > _o.MidToleranceLu))
+            Math.Abs(_o.TargetLufs - shortTermLufs) > _o.MidToleranceLu)
         {
             diff = _o.TargetLufs - shortTermLufs;
             rate = MidRate(diff);
-            if (inTransition) rate = Math.Max(rate, TransitionRateDbPerSec);
         }
         // 源切换：未触发中速层，但短时甩离集成基准 >5 LU 持续 3s → 放宽到 1 dB/s 加速重校准
         else if (double.IsFinite(shortTermLufs) && double.IsFinite(integratedLufs) &&

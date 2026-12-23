@@ -52,7 +52,7 @@ public sealed class SystemVolumeBinding : IDisposable
     /// 最近一次推送到 pipeline 的音量百分比；-1 表示端点无音量（NaN 回退）
     public int CurrentPercent => _currentPercent;
     public bool CurrentMuted => _currentMuted;
-    /// 最近一次推送到 pipeline 的输出增益（dB）；无端点时为 0
+    /// 最近一次推送到 pipeline 的输出增益（dB）；从未读到端点时为 0 dB
     public double CurrentGainDb => Volatile.Read(ref _currentGainDb);
 
     /// 系统音量百分比 + 静音态 → (输出增益 dB, 是否静音)。NaN → 0 dB 回退。
@@ -60,7 +60,7 @@ public sealed class SystemVolumeBinding : IDisposable
     {
         if (double.IsNaN(percent)) return (0.0, false);
         int p = (int)Math.Round(Math.Clamp(percent, 0, 100));
-        if (muted || UserVolumeCurve.IsMute(p)) return (UserVolumeCurve.ToGainDb(0), true);
+        if (muted || UserVolumeCurve.IsMute(p)) return (UserVolumeCurve.ToGainDb(p), true);
         return (UserVolumeCurve.ToGainDb(p), false);
     }
 
@@ -193,7 +193,7 @@ public sealed class SystemVolumeBinding : IDisposable
         if (now - _lastWarnTicks > 30_000)
         {
             _lastWarnTicks = now;
-            _log.Warning($"volume binding: read failed ({ex.GetType().Name}); keeping last target, re-acquiring endpoint");
+            _log.Warning($"volume binding: read failed ({ex.GetType().Name}); keeping last output gain, re-acquiring endpoint");
         }
     }
 

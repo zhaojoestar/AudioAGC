@@ -47,8 +47,9 @@ public class SystemVolumeBindingTests
     [Fact]
     public void SystemMute_ForcesMuteEvenAtFullVolume()
     {
-        var (_, mute) = SystemVolumeBinding.MapState(100, muted: true);
+        var (gainDb, mute) = SystemVolumeBinding.MapState(100, muted: true);
         Assert.True(mute);
+        Assert.Equal(8.0, gainDb, 6);
     }
 
     [Fact]

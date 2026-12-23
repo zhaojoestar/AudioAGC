@@ -42,6 +42,15 @@ public class ConfigStoreTests : IDisposable
     }
 
     [Fact]
+    public void OldConfig_WithRemovedLowVolumeNotify_StillLoads()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(Path1, "{\"TargetLufs\": -14, \"LowVolumeNotify\": true }");
+        var cfg = ConfigStore.Load(Path1);
+        Assert.Equal(-14.0, cfg.TargetLufs);
+    }
+
+    [Fact]
     public void CorruptJson_BacksUpAndReturnsDefaults()
     {
         Directory.CreateDirectory(_dir);

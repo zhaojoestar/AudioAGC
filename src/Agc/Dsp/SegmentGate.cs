@@ -41,7 +41,7 @@ public sealed class SegmentGate
     private const double OnsetConfirmSec = 0.4;
     /// 计时比较容差（s）：_silenceSec/_headSec 逐 tick 累加 _tickPeriod 有浮点误差（10 次 0.1 得
     /// 0.9999999999999999），无容差则「≥ N 秒」在恰等边界永不触发、实际退化为「≥ N+1 tick」
-    /// （GainController.AtPositiveClamp 同因加 1e-6）；容差远小于 1 tick，不改变物理语义。
+    /// 容差远小于 1 tick，不改变物理语义。
     private const double TimeEpsilonSec = 1e-6;
 
     private readonly SegmentGateOptions _o;

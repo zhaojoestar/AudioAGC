@@ -22,7 +22,6 @@ public sealed class SettingsWindow : Form
     private Label _statusLabel = null!;
     private ComboBox _deviceCombo = null!;
     private CheckBox _autostartCheck = null!;
-    private CheckBox _lowNotifyCheck = null!;
     private CheckBox _logCheck = null!;
     private Button _setDefaultBtn = null!;
     private Button _saveBtn = null!;
@@ -92,12 +91,10 @@ public sealed class SettingsWindow : Form
         };
         layout.Controls.Add(_setDefaultBtn);
 
-        // 自启 / 提示 / 日志
+        // 自启 / 日志
         _autostartCheck = new CheckBox { Text = "开机自启", Checked = _config.Autostart, AutoSize = true };
-        _lowNotifyCheck = new CheckBox { Text = "内容过轻提示（AGC 增益上限）", Checked = _config.LowVolumeNotify, AutoSize = true };
         _logCheck = new CheckBox { Text = "日志", Checked = _config.LoggingEnabled, AutoSize = true };
         layout.Controls.Add(_autostartCheck);
-        layout.Controls.Add(_lowNotifyCheck);
         layout.Controls.Add(_logCheck);
 
         // —— 分段调音 ——
@@ -168,14 +165,12 @@ public sealed class SettingsWindow : Form
             return;
         }
         string state = snap.Enabled ? "自动" : "已暂停";
-        string clampHint = snap.AtPositiveClamp
-            ? "\n提示：内容过轻，AGC 增益已达 +15 dB 上限；可提高系统音量（最多再 +8 dB）。" : "";
         string seg = _pipeline.Gate.Enabled
             ? "    段状态：" + SegmentStateText(snap.SegmentState)
             : "    段状态：实时模式";
         _statusLabel.Text =
             $"状态：{state}    AGC 响度：{FormatLufs(snap.MomentaryLufs)} LUFS（短时 {FormatLufs(snap.ShortTermLufs)}）" +
-            $"\nAGC 增益：{snap.GainDb:F1} dB    输出增益：{snap.OutputGainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + seg + clampHint;
+            $"\nAGC 增益：{snap.GainDb:F1} dB    输出增益：{snap.OutputGainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + seg;
     }
 
     private static string SegmentStateText(SegmentState s) => s switch
@@ -212,7 +207,6 @@ public sealed class SettingsWindow : Form
     {
         _config.OutputDeviceId = (_deviceCombo.SelectedItem as NAudio.CoreAudioApi.MMDevice)?.ID ?? "";
         _config.Autostart = _autostartCheck.Checked;
-        _config.LowVolumeNotify = _lowNotifyCheck.Checked;
         _config.LoggingEnabled = _logCheck.Checked;
         _config.SegmentModeEnabled = _segmentCheck.Checked;
         _config.SegmentSilenceGapSec = (double)_gapInput.Value;

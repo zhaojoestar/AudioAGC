@@ -20,7 +20,6 @@ public sealed class GainControllerOptions
     public double PreheatClampDb = 6.0;
     public double SilenceLufs = -70.0;
     public double SilenceResetSec = 10.0;
-    public double ClampNotifySec = 300.0;
 }
 
 public sealed class GainController
@@ -28,7 +27,7 @@ public sealed class GainController
     private readonly GainControllerOptions _o;
     private readonly double _tickPeriod;
     private double _currentTargetDb;
-    private double _silenceSeconds, _jumpSeconds, _clampSeconds;
+    private double _silenceSeconds, _jumpSeconds;
     private bool _silenceResetPending;
 
     public GainController(GainControllerOptions options, double tickPeriodSec = 0.1)
@@ -36,10 +35,6 @@ public sealed class GainController
         _o = options;
         _tickPeriod = tickPeriodSec;
     }
-
-    // 注：计划原为 _clampSeconds >= _o.ClampNotifySec；3000 次累加 0.1s 因浮点误差得 299.9999999999997 < 300，
-    // 恰在边界（tick×3000 = 名义 300.0s）时不触发，故加 1e-6 容差（远小于 1 tick，不改变物理语义）
-    public bool AtPositiveClamp => _clampSeconds + 1e-6 >= _o.ClampNotifySec;
 
     /// 静音≥10s 时返回 true 一次（Pipeline 据此调用 meter.ResetIntegrated()）
     public bool ConsumeSilenceReset()
@@ -52,7 +47,7 @@ public sealed class GainController
     public void Reset()
     {
         _currentTargetDb = 0;
-        _silenceSeconds = 0; _jumpSeconds = 0; _clampSeconds = 0;
+        _silenceSeconds = 0; _jumpSeconds = 0;
         _silenceResetPending = false;
     }
 

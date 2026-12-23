@@ -3,7 +3,7 @@ namespace Agc.Dsp;
 public struct PipelineStats
 {
     public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb, TargetDb, OutputGainDb;
-    public bool Enabled, AtPositiveClamp, IsSilent, Muted;
+    public bool Enabled, IsSilent, Muted;
     public SegmentState SegmentState;
 }
 
@@ -26,7 +26,7 @@ public sealed class Pipeline
     private double _maxRateDbPerSec;
     private double _elapsed;
     private double _snapMomentary, _snapShort, _snapIntegrated, _snapGain, _snapTarget;
-    private bool _snapClamp, _snapSilent;
+    private bool _snapSilent;
     private int _snapSegmentState;
 
     public Pipeline(LoudnessMeter meter, GainController controller, GainSmoother smoother,
@@ -82,7 +82,6 @@ public sealed class Pipeline
         Volatile.Write(ref _snapMomentary, _meter.MomentaryLUFS);
         Volatile.Write(ref _snapShort, _meter.ShortTermLUFS);
         Volatile.Write(ref _snapIntegrated, _meter.IntegratedLUFS);
-        Volatile.Write(ref _snapClamp, _controller.AtPositiveClamp);
         Volatile.Write(ref _snapSilent, _meter.IsSilentBlock);
     }
 
@@ -104,7 +103,7 @@ public sealed class Pipeline
         Volatile.Write(ref _snapSegmentState, (int)_gate.State);
 
         // 传入实际生效增益（GainSmoother 当前值）作为闭环基准，而非控制器内部指令：
-        // 指令与实际经速率限幅解耦，以指令为基准会 windup 到 ±15 轨（实机律动→忽大忽小根因）
+        // 指令与实际经速率限幅解耦，以指令为基准会 windup 到限幅轨（实机律动→忽大忽小根因）
         var (target, rate) = _controller.Update(
             _meter.MomentaryLUFS, _meter.ShortTermLUFS, _meter.IntegratedLUFS,
             _smoother.CurrentGainDb, _elapsed, frozenHold);
@@ -142,7 +141,6 @@ public sealed class Pipeline
         TargetDb = Volatile.Read(ref _snapTarget),
         OutputGainDb = _volumeSmoother.CurrentGainDb,
         Enabled = Volatile.Read(ref _enabled),
-        AtPositiveClamp = Volatile.Read(ref _snapClamp),
         IsSilent = Volatile.Read(ref _snapSilent),
         Muted = Volatile.Read(ref _muted),
         SegmentState = (SegmentState)Volatile.Read(ref _snapSegmentState)

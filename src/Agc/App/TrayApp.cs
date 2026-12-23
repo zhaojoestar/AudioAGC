@@ -21,7 +21,6 @@ public sealed class TrayApp : ApplicationContext
 
     private readonly NotifyIcon _icon;
     private bool _paused;
-    private bool _lowVolumeNotified;
 
     public TrayApp(AgcConfig config, string configPath, DeviceManager devices,
         Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, IAgcLogger log,
@@ -138,13 +137,6 @@ public sealed class TrayApp : ApplicationContext
             double input = double.IsFinite(snap.MomentaryLufs) ? snap.MomentaryLufs - snap.GainDb : double.NaN;
             _log.Info($"diag: vol={_volumeBinding.CurrentPercent}% vgain={snap.OutputGainDb:F1} gainT={snap.TargetDb:F1} gain={snap.GainDb:F1} " +
                       $"in={input:F1} mom={snap.MomentaryLufs:F1} st={snap.ShortTermLufs:F1} int={snap.IntegratedLufs:F1}");
-        }
-        if (snap.AtPositiveClamp && _config.LowVolumeNotify && !_lowVolumeNotified)
-        {
-            _lowVolumeNotified = true;
-            _icon.ShowBalloonTip(5000, "AGC", "内容过轻：AGC 增益已达 +15 dB 上限；可提高系统音量（最多再 +8 dB）。", ToolTipIcon.Warning);
-            _config.LowVolumeNotify = false;      // 一次性；设置窗可重新开启
-            ConfigStore.Save(_configPath, _config);
         }
     }
 }

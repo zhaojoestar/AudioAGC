@@ -119,7 +119,11 @@ public sealed class Pipeline
     public void SetTargetLufs(double lufs) => _controller.SetTargetLufs(lufs);
 
     /// 系统音量映射后的独立输出增益（dB，AGC 之后、限幅之前）。不参与 AGC 闭环。
-    public void SetOutputGainDb(double db) => Volatile.Write(ref _outputGainDb, Math.Clamp(db, -60.0, 12.0));
+    public void SetOutputGainDb(double db)
+    {
+        if (!double.IsFinite(db)) db = 0.0;
+        Volatile.Write(ref _outputGainDb, Math.Clamp(db, -60.0, 12.0));
+    }
 
     /// 静音：输出全零（0% 目标）；恢复时从零增益+干净集成窗重新起步，避免爆音/旧基准拖尾
     public void SetMute(bool m)

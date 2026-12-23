@@ -150,6 +150,92 @@ public class PipelineTests
     }
 
     [Fact]
+    public void MuteUnmute_PreservesOutputGain()
+    {
+        var pipe = New();
+        pipe.Enabled = false;
+        pipe.SetOutputGainDb(-6.0);
+        var input = TestAudio.Sine(1000, Fs, 0.5, 2.0);
+        var left = (float[])input.Clone();
+        var right = (float[])input.Clone();
+        pipe.Process(new[] { left, right }, input.Length);
+
+        pipe.SetMute(true);
+        var mutedLeft = (float[])input.Clone();
+        var mutedRight = (float[])input.Clone();
+        pipe.Process(new[] { mutedLeft, mutedRight }, input.Length);
+        Assert.Equal(0f, mutedLeft[1234], 5);
+
+        pipe.SetMute(false);
+        var outLeft = (float[])input.Clone();
+        var outRight = (float[])input.Clone();
+        pipe.Process(new[] { outLeft, outRight }, input.Length);
+        int start = input.Length - Fs / 2;
+        double ratio = Rms(outLeft, start, Fs / 2) / Rms(input, start, Fs / 2);
+        Assert.Equal(Math.Pow(10, -6.0 / 20), ratio, 2);
+        Assert.Equal(-6.0, pipe.Snapshot().OutputGainDb, 1);
+    }
+
+    [Fact]
+    public void BypassToggle_PreservesOutputGain()
+    {
+        var pipe = New();
+        var reference = New();                        // 0 dB 用户增益对照；抵消测量链的 K 加权
+        pipe.SetOutputGainDb(-6.0);
+        pipe.Enabled = false;
+        reference.Enabled = false;
+        var input = TestAudio.Sine(1000, Fs, 0.5, 2.0);
+        var l1 = (float[])input.Clone();
+        var r1 = (float[])input.Clone();
+        var refL1 = (float[])input.Clone();
+        var refR1 = (float[])input.Clone();
+        pipe.Process(new[] { l1, r1 }, input.Length);
+        reference.Process(new[] { refL1, refR1 }, input.Length);
+
+        pipe.Enabled = true;                          // ResetAfterBypass 不应重置用户增益
+        reference.Enabled = true;
+        Assert.Equal(-6.0, pipe.Snapshot().OutputGainDb, 1);
+
+        var l2 = (float[])input.Clone();
+        var r2 = (float[])input.Clone();
+        var refL2 = (float[])input.Clone();
+        var refR2 = (float[])input.Clone();
+        pipe.Process(new[] { l2, r2 }, input.Length);
+        reference.Process(new[] { refL2, refR2 }, input.Length);
+        int start = input.Length - Fs / 2;
+        double ratio = Rms(l2, start, Fs / 2) / Rms(refL2, start, Fs / 2);
+        Assert.Equal(Math.Pow(10, -6.0 / 20), ratio, 2);
+        Assert.Equal(-6.0, pipe.Snapshot().OutputGainDb, 1);
+    }
+
+    [Fact]
+    public void OutputGainSnapshot_ReflectsSmoothedActualGain()
+    {
+        var pipe = New();
+        pipe.SetOutputGainDb(-6.0);
+        var input = TestAudio.Sine(1000, Fs, 0.1, 0.01);   // 10 ms = 480 帧
+        var left = (float[])input.Clone();
+        var right = (float[])input.Clone();
+        pipe.Process(new[] { left, right }, input.Length);
+        // 200 dB/s × 10 ms ≈ 2 dB；快照应是平滑后的实际值，而非 -6 目标
+        Assert.InRange(pipe.Snapshot().OutputGainDb, -4.0, -0.5);
+    }
+
+    [Fact]
+    public void SetOutputGainDb_NonFinite_IsTreatedAsZero()
+    {
+        var pipe = New();
+        pipe.SetOutputGainDb(double.NaN);
+        var input = TestAudio.Sine(1000, Fs, 0.5, 1.0);
+        var left = (float[])input.Clone();
+        var right = (float[])input.Clone();
+        pipe.Process(new[] { left, right }, input.Length);
+        Assert.All(left, s => Assert.True(float.IsFinite(s)));
+        Assert.All(right, s => Assert.True(float.IsFinite(s)));
+        Assert.Equal(0.0, pipe.Snapshot().OutputGainDb, 3);
+    }
+
+    [Fact]
     public void Muted_OutputsSilence()
     {
         var pipe = New();

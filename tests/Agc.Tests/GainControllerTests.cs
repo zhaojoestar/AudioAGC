@@ -247,4 +247,13 @@ public class GainControllerTests
         Assert.InRange(target, 39.9, 40.1);
         Assert.Equal(2.0, rate, 3);
     }
+
+    [Fact]
+    public void FrozenHold_DoesNotFreeze_WhenIntegratedUnknown()
+    {
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (target, rate) = c.Update(-46, -46, double.NaN, 10.0, 60.0, frozenHold: true);
+        Assert.InRange(target, 39.9, 40.1);
+        Assert.Equal(2.0, rate, 3);
+    }
 }

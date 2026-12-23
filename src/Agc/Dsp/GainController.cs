@@ -83,15 +83,11 @@ public sealed class GainController
             return (safeTarget, _o.SafetyDownRateDbPerSec);
         }
 
-        // 分段模式冻结期：短时动态保持；但长期集成响度离目标 >3 LU 时仍允许校正基线，
-        // 否则默认分段模式下极轻内容会被段头 5s/10 dB 限制卡住，永远到不了目标。
-        if (frozenHold)
-        {
-            bool baselineFar = double.IsFinite(integratedLufs) &&
-                               Math.Abs(_o.TargetLufs - integratedLufs) > _o.MidToleranceLu;
-            if (!baselineFar)
-                return (current, 0.0);
-        }
+        // 分段模式冻结期：仅当集成基线已知且在目标 ±3 LU 内时保持；
+        // 基线未知（NaN/Inf）或偏差更大时允许继续校正，否则极轻内容会被段头限制卡住。
+        if (frozenHold && double.IsFinite(integratedLufs) &&
+            Math.Abs(_o.TargetLufs - integratedLufs) <= _o.MidToleranceLu)
+            return (current, 0.0);
 
         // 静音：源电平估计连续 < -70 LUFS 持续 10s → 保持当前增益（零速率），并标记集成窗口重置
         // （NaN 与 -Inf 的处理：NaN < -70 为 false → 视为非静音；-Inf < -70 为 true → 静音）

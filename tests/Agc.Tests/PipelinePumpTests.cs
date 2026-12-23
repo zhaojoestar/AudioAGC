@@ -4,7 +4,7 @@ using Xunit;
 namespace Agc.Tests;
 
 /// 全管线闭环复现/回归：真实 LoudnessMeter + GainController + GainSmoother + PeakLimiter
-/// 跑合成内容，复现实机日志（2026-09-07 19:25 段，音量恒定 20% = 目标 -24.4 LUFS）的
+/// 跑合成内容，复现实机日志（2026-09-07 19:25 段，固定目标 -24.4 LUFS）的
 /// 病理特征：增益周期性地在 ±15 轨之间摆（gainT=+15 占 36/51 样本、gain 实际只到 -6、
 /// 输出瞬态差 27+ LU）→ 用户听到"忽大忽小"。
 public class PipelinePumpTests
@@ -12,7 +12,7 @@ public class PipelinePumpTests
     private const int Rate = 48000;
     private const double LoudLufs = -21.0;    // 实机 in 列常态区间 -18..-29 的两端
     private const double QuietLufs = -28.0;
-    private const double TargetLufs = -24.4;  // 实机 vol=20%
+    private const double TargetLufs = -24.4;  // 历史日志对应目标（当时系统音量 20%）
     private const double SectionSec = 10.0;
     private const double WarmupSec = 60.0;
     private const double TotalSec = 150.0;

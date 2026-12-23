@@ -125,7 +125,7 @@ public sealed class Pipeline
         Volatile.Write(ref _outputGainDb, Math.Clamp(db, -60.0, 12.0));
     }
 
-    /// 静音：输出全零（0% 目标）；恢复时从零增益+干净集成窗重新起步，避免爆音/旧基准拖尾
+    /// 静音：输出全零（系统音量 0%/静音）；恢复时从零增益+干净集成窗重新起步，避免爆音/旧基准拖尾
     public void SetMute(bool m)
     {
         bool was = Volatile.Read(ref _muted);

@@ -10,7 +10,8 @@
 
 | 我想知道 | 读这篇 |
 |---|---|
-| 要解决什么问题、算法规格（BS.1770-4 测量、三层增益、限幅、音量映射） | [`superpowers/specs/2026-09-03-agc-design.md`](superpowers/specs/2026-09-03-agc-design.md) |
+| 要解决什么问题、算法规格（BS.1770-4 测量、三层增益、限幅） | [`superpowers/specs/2026-09-03-agc-design.md`](superpowers/specs/2026-09-03-agc-design.md) |
+| 系统音量如何映射为输出增益、为何与 AGC 目标解耦 | [`superpowers/specs/2026-12-23-agc-user-volume-decoupling-design.md`](superpowers/specs/2026-12-23-agc-user-volume-decoupling-design.md) |
 | 每块代码的职责、公共接口契约、逐任务实施步骤 | [`superpowers/plans/2026-09-03-agc-implementation.md`](superpowers/plans/2026-09-03-agc-implementation.md) |
 | 开机自启弹黑窗口的根因与修法（WinExe + PE Subsystem 回归测试） | [`superpowers/specs/2026-09-10-agc-silent-startup-design.md`](superpowers/specs/2026-09-10-agc-silent-startup-design.md) |
 | 静默自启的 TDD 步骤与真机验证清单 | [`superpowers/plans/2026-09-10-agc-silent-startup.md`](superpowers/plans/2026-09-10-agc-silent-startup.md) |

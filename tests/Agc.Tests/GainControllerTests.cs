@@ -114,7 +114,7 @@ public class GainControllerTests
             double output = input + gain;
             var (target, _) = c.Update(output, output, output, gain, 60 + (t + 1) * 0.1);
             // 模拟 GainSmoother：20 dB/s 限幅追 target（每 tick 0.1s → 最多 2 dB）
-            gain = Math.Max(-15, Math.Min(15, gain + Math.Clamp(target - gain, -2, 2)));
+            gain = Math.Max(-15, gain + Math.Clamp(target - gain, -2, 2));
         }
         Assert.InRange(gain, -8.4, -7.6);      // 修复前：-4
     }
@@ -135,7 +135,7 @@ public class GainControllerTests
             win[wi % win.Length] = output; wi++;
             double st = win.Sum() / win.Length;                  // 短时 ≈ 3s 滑窗
             var (target, rate) = c.Update(st, st, -20.0, gain, 60 + (t + 1) * 0.1);
-            gain = Math.Max(-15, Math.Min(15, gain + Math.Clamp(target - gain, -rate * 0.1, rate * 0.1)));
+            gain = Math.Max(-15, gain + Math.Clamp(target - gain, -rate * 0.1, rate * 0.1));
             if (t >= 600)
             {
                 if (output < minOut) minOut = output;
@@ -150,7 +150,7 @@ public class GainControllerTests
     public void MidLayer_AttackAndRelease_UseSameBudget()
     {
         // 速率预算防极限环（实机"忽大忽小"根因）：攻击与释放同量级（2/2），
-        // 不用 20/1 压快放慢 —— 快压会瞬间砸穿 ±15 轨，慢放补不回来就变成常驻极限环。
+        // 不用 20/1 压快放慢 —— 快压会瞬间砸穿压制下限轨，慢放补不回来就变成常驻极限环。
         var c = New();
         c.Update(-16, -16, -16, 0.0, 60);
         // 需要压（diff<0）→ MidRateDbPerSec
@@ -162,14 +162,29 @@ public class GainControllerTests
     }
 
     [Fact]
-    public void PositiveClamp_SaturatesFlagsAfterFiveMinutes()
+    public void QuietContent_BoostsBeyondOldFifteenDbCap()
     {
-        var c = New();
-        c.Update(-16, -16, -16, 0.0, 60);
-        // 测量一直 -32 → 需要 +16 > +15 钳位
-        for (int t = 0; t < 5 * 60 * 10; t++)
-            c.Update(-32, -32, -32, 0.0, 60 + (t + 1) * 0.1);
-        Assert.True(c.AtPositiveClamp);
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (target, rate) = c.Update(-60, -60, -60, 0.0, 60.0);
+        Assert.InRange(target, 43.9, 44.1);
+        Assert.Equal(2.0, rate, 3);
+    }
+
+    [Fact]
+    public void LoudContent_StillClampedAtMinusFifteenDb()
+    {
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (target, _) = c.Update(0, 0, 0, 0.0, 60.0);
+        Assert.Equal(-15.0, target, 3);
+    }
+
+    [Fact]
+    public void SilenceGate_StillPreventsBoost()
+    {
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (target, rate) = c.Update(-80, -80, -80, 0.0, 60.0);
+        Assert.Equal(0.0, target, 3);
+        Assert.Equal(0.0, rate, 3);
     }
 
     [Fact]

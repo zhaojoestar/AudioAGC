@@ -9,12 +9,12 @@ public sealed class GainControllerOptions
     public double SourceSwitchDurationSec = 3.0;
     public double MidToleranceLu = 3.0;
     /// 中速层速率（dB/s）。约束：过冲 ≈ 速率 × 测量窗滞(短时 3.2s 窗 ≈1.6-2s)。
-    /// 20 dB/s → 过冲 32-40 dB，会瞬时砸到 ±15 轨并触发内部指令 rail-pinning（= 实测"忽大忽小"极限环）。
+    /// 20 dB/s → 过冲 32-40 dB，会瞬时砸到压制下限轨并触发内部指令 rail-pinning（= 实测"忽大忽小"极限环）。
     /// 2 dB/s → 过冲 ≤4 LU，与容差(3 LU)同量级；攻击与释放同预算，分段切换不朝单方向累积。
     public double MidRateDbPerSec = 2.0;
     /// 释放与攻击同预算（2，见上）。过慢会在静段残留 8+ LU 欠响（实机同段观测）。
     public double MidReleaseRateDbPerSec = 2.0;
-    public double MaxGainDb = 15.0;
+    /// 压制上限（负向）；正向提升不设上限（实际边界由 SilenceLufs 静音门限决定）。
     public double MinGainDb = -15.0;
     public double PreheatDurationSec = 30.0;
     public double PreheatClampDb = 6.0;
@@ -63,9 +63,9 @@ public sealed class GainController
     private double MidRate(double diff) => diff < 0 ? _o.MidRateDbPerSec : _o.MidReleaseRateDbPerSec;
 
     /// 闭环以**实际生效增益**（GainSmoother 当前值）为基准而不是内部指令：
-    /// 指令轨与实际轨经速率限幅分离，若以内部指令做基准，指令先飙到 ±15 轨（实机
-    /// gainT=+15 持续 36/51 样本且实际 gain 只到 -6）——那是积分 windup，内容切换时
-    /// 指令再反打 -15，形成"忽大忽小"极限环。以实际增益做基准时状态即被限幅器钳住，
+    /// 指令轨与实际轨经速率限幅分离，若以内部指令做基准，指令会先冲到限幅轨/大幅过冲
+    /// （历史实机 gainT 长期贴轨而实际 gain 远未到位）——那是积分 windup，内容切换时
+    /// 指令再反打，形成"忽大忽小"极限环。以实际增益做基准时状态即被限幅器钳住，
     /// 不 windup，过冲≈速率×窗滞（≤12 LU）也由 PeakLimiter 兜底。
     public (double TargetDb, double MaxRateDbPerSec) Update(
         double momentaryLufs, double shortTermLufs, double integratedLufs,
@@ -98,7 +98,7 @@ public sealed class GainController
                 diff = Math.Clamp(_o.TargetLufs - shortTermLufs, -_o.PreheatClampDb, _o.PreheatClampDb);
                 // 预热期内不触发中速层（基准本身即短时，避免叠加双计）
                 // 目标增益 = 当前增益 + 误差（闭环增量修正；下同，diff 是残差不是绝对值）
-                double preheatTarget = Math.Clamp(current + diff, _o.MinGainDb, _o.MaxGainDb);
+                double preheatTarget = Math.Max(current + diff, _o.MinGainDb);
                 return (preheatTarget, _o.SlowRateDbPerSec);
             }
             return (current, rate);
@@ -131,10 +131,7 @@ public sealed class GainController
 
         // 目标增益 = 当前(实际)增益 + 误差（闭环增量修正）：压下去再测，残余误差逐 tick 缩小直至收敛；
         // 若把误差直接当绝对值（旧实现），稳态停在 (目标-输入)/2（半修正），输出响度比目标高一截。
-        double target = Math.Clamp(current + diff, _o.MinGainDb, _o.MaxGainDb);
-
-        // 正钳位计时（供 5 分钟提示）；脱离钳位清零
-        if (target >= _o.MaxGainDb - 0.01) _clampSeconds += _tickPeriod; else _clampSeconds = 0;
+        double target = Math.Max(current + diff, _o.MinGainDb);
         _currentTargetDb = target;
         return (target, rate);
     }

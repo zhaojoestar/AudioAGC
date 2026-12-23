@@ -201,7 +201,7 @@ public sealed class SettingsWindow : Form
         int p = _volumeBinding.CurrentPercent;
         string head = p < 0
             ? "无音量端点信息，输出增益 0 dB"
-            : $"当前 {p}% · 输出增益 {_volumeBinding.CurrentGainDb:F1} dB（名义 {UserVolumeCurve.ToNominalLufs(p, _config.TargetLufs):F0} LUFS）";
+            : $"当前 {p}% · 输出增益 {_volumeBinding.CurrentGainDb:F1} dB（名义 {UserVolumeCurve.ToNominalLufs(p, _config.TargetLufs):F1} LUFS）";
         if (_volumeBinding.CurrentMuted) head += "（已静音）";
         return $"跟随系统音量 · {head}";
     }

@@ -4,7 +4,9 @@ using NAudio.CoreAudioApi;
 
 namespace Agc.Audio;
 
-/// 监听系统默认播放设备（VB-Cable）端点音量 → 映射为 AGC 目标响度（0-100% 分段线性）与静音。
+/// 监听系统默认播放设备（VB-Cable）端点音量 → 独立输出增益（0-100% 分段线性）与静音。
+/// 端点音量不衰减 AGC 的采集输入（实机探针 0.0 dB），因此把它反馈为 Pipeline 的输出增益
+/// （AGC 归一之后、限幅之前），不参与 AGC 目标与 ±15 dB 限幅。
 /// 以 500ms 轮询读取（VB-Cable 端点的音量变更通知不可靠；轮询同时覆盖任务栏滑块、键盘音量键、程序内调节），
 /// 设备变更时自动重绑定。映射为纯函数（MapState），轮询/COM 接线由实机验证。
 ///
@@ -24,7 +26,6 @@ public sealed class SystemVolumeBinding : IDisposable
     private readonly DeviceManager _devices;
     private readonly Pipeline _pipeline;
     private readonly IAgcLogger _log;
-    private readonly double _fallbackLufs;
     private readonly object _lock = new();
     private MMDevice? _device;            // 创建 _endpoint 的源对象，必须同存活（见类注释 ①）
     private AudioEndpointVolume? _endpoint;
@@ -33,32 +34,34 @@ public sealed class SystemVolumeBinding : IDisposable
     private System.Threading.Timer? _poll;
     private volatile int _currentPercent = -1;
     private volatile bool _currentMuted;
-    private double _lastPushedLufs = double.NaN;
+    private double _currentGainDb;
+    private double _lastPushedGainDb = double.NaN;
     private bool _lastPushedMute;
     private bool _hasGoodState;
     private long _lastWarnTicks;
     private long _lastRebindTicks;
 
-    public SystemVolumeBinding(DeviceManager devices, Pipeline pipeline, IAgcLogger log, double fallbackLufs)
+    public SystemVolumeBinding(DeviceManager devices, Pipeline pipeline, IAgcLogger log)
     {
         _devices = devices;
         _pipeline = pipeline;
         _log = log;
-        _fallbackLufs = fallbackLufs;
         _devices.DevicesChanged += () => { if (_running) Reload(); };
     }
 
     /// 最近一次推送到 pipeline 的音量百分比；-1 表示端点无音量（NaN 回退）
     public int CurrentPercent => _currentPercent;
     public bool CurrentMuted => _currentMuted;
+    /// 最近一次推送到 pipeline 的输出增益（dB）；无端点时为 0
+    public double CurrentGainDb => Volatile.Read(ref _currentGainDb);
 
-    /// 系统音量百分比 + 静音态 → (目标 LUFS, AGC 是否静音)。NaN → 回退配置值。
-    public static (double Lufs, bool Mute) MapState(double percent, bool muted, double fallbackLufs)
+    /// 系统音量百分比 + 静音态 → (输出增益 dB, 是否静音)。NaN → 0 dB 回退。
+    public static (double GainDb, bool Mute) MapState(double percent, bool muted)
     {
-        if (double.IsNaN(percent)) return (fallbackLufs, false);
+        if (double.IsNaN(percent)) return (0.0, false);
         int p = (int)Math.Round(Math.Clamp(percent, 0, 100));
-        if (muted || p <= 0) return (TargetLoudnessMapper.ToLufs(0), true);
-        return (TargetLoudnessMapper.ToLufs(p), false);
+        if (muted || UserVolumeCurve.IsMute(p)) return (UserVolumeCurve.ToGainDb(0), true);
+        return (UserVolumeCurve.ToGainDb(p), false);
     }
 
     public void Start()
@@ -144,32 +147,34 @@ public sealed class SystemVolumeBinding : IDisposable
 
         if (failed)
         {
-            // 读取瞬时失败/无端点：保持上次目标不动，避免目标在回退值间来回跳（响度抽 Pump）；
-            // 从未获得过好值时才用配置兜底。
+            // 读取瞬时失败/无端点：保持上次输出增益不动，避免输出在回退值间来回跳；
+            // 从未获得过好值时才用 0 dB 兜底（即 AGC 目标响度）。
             if (!_hasGoodState)
             {
-                var fb = MapState(double.NaN, false, _fallbackLufs);
-                _lastPushedLufs = fb.Lufs;
+                var fb = MapState(double.NaN, false);
+                _lastPushedGainDb = fb.GainDb;
                 _lastPushedMute = fb.Mute;
-                _log.Info($"volume binding: no endpoint read yet → target {fb.Lufs:F1} LUFS (config fallback)");
-                _pipeline.SetTargetLufs(fb.Lufs);
+                _log.Info($"volume binding: no endpoint read yet → output {fb.GainDb:F1} dB (fallback)");
+                _pipeline.SetOutputGainDb(fb.GainDb);
                 _pipeline.SetMute(fb.Mute);
+                Volatile.Write(ref _currentGainDb, fb.GainDb);
             }
             return;
         }
 
         _hasGoodState = true;
-        var (lufs, mute) = MapState(percent, systemMuted, _fallbackLufs);
-        if (lufs != _lastPushedLufs || mute != _lastPushedMute)
+        var (gainDb, mute) = MapState(percent, systemMuted);
+        if (gainDb != _lastPushedGainDb || mute != _lastPushedMute)
         {
-            _lastPushedLufs = lufs;
+            _lastPushedGainDb = gainDb;
             _lastPushedMute = mute;
-            _log.Info($"volume binding: {percent:F0}% (mute={systemMuted}) → target {lufs:F1} LUFS, mute={mute}");
+            _log.Info($"volume binding: {percent:F0}% (mute={systemMuted}) → output {gainDb:F1} dB, mute={mute}");
         }
-        _pipeline.SetTargetLufs(lufs);
+        _pipeline.SetOutputGainDb(gainDb);
         _pipeline.SetMute(mute);
         _currentPercent = double.IsNaN(percent) ? -1 : (int)Math.Round(Math.Clamp(percent, 0, 100));
         _currentMuted = mute;
+        Volatile.Write(ref _currentGainDb, gainDb);
     }
 
     /// 节流重绑；force 用于启动即拉取。

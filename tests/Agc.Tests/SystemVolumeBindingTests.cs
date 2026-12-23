@@ -1,5 +1,4 @@
 using Agc.Audio;
-using Agc.Dsp;
 using Xunit;
 
 namespace Agc.Tests;
@@ -7,56 +6,56 @@ namespace Agc.Tests;
 public class SystemVolumeBindingTests
 {
     [Fact]
-    public void NaNPercent_FallsBackToConfig()
+    public void NaNPercent_FallsBackToUnityGain()
     {
-        var (lufs, mute) = SystemVolumeBinding.MapState(double.NaN, muted: false, fallbackLufs: -14);
-        Assert.Equal(-14, lufs, 6);
+        var (gainDb, mute) = SystemVolumeBinding.MapState(double.NaN, muted: false);
+        Assert.Equal(0.0, gainDb, 6);
         Assert.False(mute);
     }
 
     [Fact]
-    public void FiftyPercent_MapsToDefaultMinusSixteen()
+    public void FiftyPercent_IsUnityGain()
     {
-        var (lufs, mute) = SystemVolumeBinding.MapState(50, muted: false, fallbackLufs: -16);
-        Assert.Equal(-16, lufs, 6);
+        var (gainDb, mute) = SystemVolumeBinding.MapState(50, muted: false);
+        Assert.Equal(0.0, gainDb, 6);
         Assert.False(mute);
     }
 
     [Fact]
-    public void HundredPercent_MapsToLoudest()
+    public void HundredPercent_IsPlusEightDb()
     {
-        var (lufs, mute) = SystemVolumeBinding.MapState(100, muted: false, fallbackLufs: -16);
-        Assert.Equal(-8, lufs, 6);
+        var (gainDb, mute) = SystemVolumeBinding.MapState(100, muted: false);
+        Assert.Equal(8.0, gainDb, 6);
         Assert.False(mute);
     }
 
     [Fact]
     public void ZeroPercent_MapsToMute()
     {
-        var (lufs, mute) = SystemVolumeBinding.MapState(0, muted: false, fallbackLufs: -16);
+        var (gainDb, mute) = SystemVolumeBinding.MapState(0, muted: false);
         Assert.True(mute);
-        Assert.Equal(-30, lufs, 6);
+        Assert.Equal(-14.0, gainDb, 6);
     }
 
     [Fact]
     public void FractionZeroishPercent_StillMutes()
     {
-        var (_, mute) = SystemVolumeBinding.MapState(0.4, muted: false, fallbackLufs: -16);
+        var (_, mute) = SystemVolumeBinding.MapState(0.4, muted: false);
         Assert.True(mute);
     }
 
     [Fact]
     public void SystemMute_ForcesMuteEvenAtFullVolume()
     {
-        var (_, mute) = SystemVolumeBinding.MapState(100, muted: true, fallbackLufs: -16);
+        var (_, mute) = SystemVolumeBinding.MapState(100, muted: true);
         Assert.True(mute);
     }
 
     [Fact]
-    public void OnePercent_MapsToQuietLoudness()
+    public void OnePercent_MapsToMinus13Point72Db()
     {
-        var (lufs, mute) = SystemVolumeBinding.MapState(1, muted: false, fallbackLufs: -16);
+        var (gainDb, mute) = SystemVolumeBinding.MapState(1, muted: false);
         Assert.False(mute);
-        Assert.Equal(-29.72, lufs, 1);
+        Assert.Equal(-13.72, gainDb, 6);
     }
 }

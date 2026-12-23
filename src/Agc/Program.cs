@@ -51,8 +51,8 @@ internal static class Program
             logger.Info($"autostart: repointed to \"{Environment.ProcessPath}\"");
         else if (reconcile == AutostartReconcileResult.Failed)
             logger.Warning("autostart: repoint failed (registry read/write error)");
-        // 目标响度跟随系统音量（任务栏/音量键）：启动时推当前音量 → 目标响度与静音
-        var volumeBinding = new SystemVolumeBinding(devices, pipeline, logger, config.TargetLufs);
+        // 系统音量 → 独立输出增益（不再改 AGC 目标；AGC 固定归一内容）
+        var volumeBinding = new SystemVolumeBinding(devices, pipeline, logger);
         volumeBinding.Start();
 
         var engine = new AudioEngine(devices, pipeline, logger);

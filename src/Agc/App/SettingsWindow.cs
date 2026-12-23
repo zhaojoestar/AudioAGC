@@ -53,8 +53,8 @@ public sealed class SettingsWindow : Form
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16), FlowDirection = FlowDirection.TopDown };
         Controls.Add(layout);
 
-        // 目标响度：跟随系统音量（任务栏/音量键调节）
-        layout.Controls.Add(new Label { Text = "目标响度" });
+        // 系统音量：独立输出增益（任务栏/音量键调节）
+        layout.Controls.Add(new Label { Text = "系统音量（输出增益）" });
         _volumeLabel = new Label { Text = FormatVolume(), AutoSize = true, ForeColor = SystemColors.GrayText };
         layout.Controls.Add(_volumeLabel);
 
@@ -94,7 +94,7 @@ public sealed class SettingsWindow : Form
 
         // 自启 / 提示 / 日志
         _autostartCheck = new CheckBox { Text = "开机自启", Checked = _config.Autostart, AutoSize = true };
-        _lowNotifyCheck = new CheckBox { Text = "主音量过低提示", Checked = _config.LowVolumeNotify, AutoSize = true };
+        _lowNotifyCheck = new CheckBox { Text = "内容过轻提示（AGC 增益上限）", Checked = _config.LowVolumeNotify, AutoSize = true };
         _logCheck = new CheckBox { Text = "日志", Checked = _config.LoggingEnabled, AutoSize = true };
         layout.Controls.Add(_autostartCheck);
         layout.Controls.Add(_lowNotifyCheck);
@@ -164,18 +164,18 @@ public sealed class SettingsWindow : Form
         var snap = _pipeline.Snapshot();
         if (snap.Muted)
         {
-            _statusLabel.Text = "状态：已静音（目标响度 0%，输出无声）";
+            _statusLabel.Text = "状态：已静音（系统音量 0% 或端点静音，输出无声）";
             return;
         }
         string state = snap.Enabled ? "自动" : "已暂停";
         string clampHint = snap.AtPositiveClamp
-            ? "\n提示：已达增益上限 +15 dB，建议调高系统音量。" : "";
+            ? "\n提示：内容过轻，AGC 增益已达 +15 dB 上限；可提高系统音量（最多再 +8 dB）。" : "";
         string seg = _pipeline.Gate.Enabled
             ? "    段状态：" + SegmentStateText(snap.SegmentState)
             : "    段状态：实时模式";
         _statusLabel.Text =
-            $"状态：{state}    响度：{FormatLufs(snap.MomentaryLufs)} LUFS（短时 {FormatLufs(snap.ShortTermLufs)}）" +
-            $"\n增益：{snap.GainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + seg + clampHint;
+            $"状态：{state}    AGC 响度：{FormatLufs(snap.MomentaryLufs)} LUFS（短时 {FormatLufs(snap.ShortTermLufs)}）" +
+            $"\nAGC 增益：{snap.GainDb:F1} dB    输出增益：{snap.OutputGainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + seg + clampHint;
     }
 
     private static string SegmentStateText(SegmentState s) => s switch
@@ -200,8 +200,8 @@ public sealed class SettingsWindow : Form
     {
         int p = _volumeBinding.CurrentPercent;
         string head = p < 0
-            ? "无音量端点信息，按配置值"
-            : $"当前 {p}% = {TargetLoudnessMapper.ToLufs(p):F0} LUFS";
+            ? "无音量端点信息，输出增益 0 dB"
+            : $"当前 {p}% · 输出增益 {_volumeBinding.CurrentGainDb:F1} dB（名义 {UserVolumeCurve.ToNominalLufs(p, _config.TargetLufs):F0} LUFS）";
         if (_volumeBinding.CurrentMuted) head += "（已静音）";
         return $"跟随系统音量 · {head}";
     }

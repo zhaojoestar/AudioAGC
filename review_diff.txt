@@ -1,0 +1,1889 @@
+﻿diff --git a/README.md b/README.md
+index 398419d..26ea452 100644
+--- a/README.md
++++ b/README.md
+@@ -11,11 +11,13 @@
+ - 托盘图标：绿色=自动，灰色=暂停（旁路）。
+ - 右键 → 启动/暂停；设置 → 输出设备、自启、日志。
+ - **音量控制**：跟随系统音量（任务栏/键盘音量键）。0% 静音、50% = -16 LUFS、100% = -8 LUFS；受增益上限 +15 dB 限制，状态栏实时提示。
++- **分段调音**（默认开启）：每段音频开始时调一次音量，之后保持不变，段内响度动态原样保留。设置中可关闭回到实时调节模式，可调静音阈值、单独关闭 SMTC/会话检测。
+ 
+ ## 常见问题
+ - **没有声音**：检查系统默认输出是否仍是虚拟声卡；托盘右键"设置 → 将 VB-Cable 设为默认输出"。
+ - **虚拟声卡采样率告警**：控制面板中把 VB-Cable 采样率设为 48kHz。
+ - **独占模式游戏**：直出物理设备，不经归一化（自行决定）。
++- **换了新视频但音量没重新调**：分段调音靠静音间隙/媒体切换/应用起播判定“新音频”，无缝连播且播放器不支持 SMTC 时会漏判——到设置里调小“静音持续秒数”或保持 SMTC 检测开启。
+ 
+ ## 开发文档
+ 设计文档、实施计划与源码结构说明见 [`docs/README.md`](docs/README.md)。
+diff --git a/docs/superpowers/plans/2026-09-22-agc-segment-mode.md b/docs/superpowers/plans/2026-09-22-agc-segment-mode.md
+index 411fe3c..073fc79 100644
+--- a/docs/superpowers/plans/2026-09-22-agc-segment-mode.md
++++ b/docs/superpowers/plans/2026-09-22-agc-segment-mode.md
+@@ -869,13 +869,21 @@ public class BoundaryDebouncerTests
+     public async Task BurstOfTriggers_FiresOnce()
+     {
+         int fired = 0;
+-        using var d = new BoundaryDebouncer(TimeSpan.FromMilliseconds(80), () => Interlocked.Increment(ref fired));
++        // 窗口/间距 ≈ 200/15 ≈ 13×（时序测试口径 ≥10×）：任一间距被调度拉长到 >窗口才可能
++        // 把突发切成两段；fire 等待用条件轮询 + 慷慨上限，防池线程饥饿把回调压过固定等待界
++        // 造成偶发红（真实时序测试的固有余量，勿改回固定 Task.Delay 后即断言）。
++        using var d = new BoundaryDebouncer(TimeSpan.FromMilliseconds(200), () => Interlocked.Increment(ref fired));
+         for (int i = 0; i < 5; i++)
+         {
+             d.Trigger();
+             await Task.Delay(15);
+         }
+-        await Task.Delay(400);
++        long deadline = Environment.TickCount64 + 5000;
++        while (fired == 0 && Environment.TickCount64 < deadline)
++            await Task.Delay(10);
++        Assert.Equal(1, fired);
++        // 稳定观察：远超窗口后仍只有一次 fire（验证 5 次触发合并为一次，而非逐个发出）
++        await Task.Delay(500);
+         Assert.Equal(1, fired);
+     }
+ 
+@@ -905,6 +913,12 @@ public class BoundaryDebouncerTests
+         Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.Zero, TimeSpan.Zero));
+         Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(3), TimeSpan.Zero));
+         Assert.True(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(5)));
++
++        // 边界/反例钉死（口径：基线 ≥5s、回跳严格 >5s，恰好 5s 不算）
++        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(5), TimeSpan.Zero));                    // 恰好 5.000s 基线 + 恰好回跳 5.000s：不算
++        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5)));         // 恰好回跳 5.000s：不算
++        Assert.True(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(4999)));  // 回跳 5.001s（刚过门槛）：算
++        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(70)));        // 反例：位置前进（前跳）不算
+     }
+ }
+ ```
+@@ -923,11 +937,19 @@ namespace Agc.Audio;
+ 
+ /// 触发合并：Trigger() 重置窗口；窗口内无新触发才真正发出一次回调。
+ /// SMTC 换项常伴随多个元数据事件（标题/时间轴/播放状态），合并为一次段边界。
++/// 线程契约：Trigger() 任意线程可调（SMTC 事件线程），回调跑在线程池上，两者天然并发。
++/// 满窗判定用 TickCount64 时间戳余量法（尾沿防抖）：回调醒来距最近一次触发未满窗口就按
++/// 剩余时间重排、不发出，满窗才 _fire()——「吞触发」（取消并发 Trigger 刚重排的窗口）与
++/// 「多发」两个竞态方向都关闭；残余的「触发恰落在发出时刻」顶多多发一次，代价有界
++///（设计 §6：SMTC 误报 = 一次多余活跃期归位，无持续副作用）。
++/// Dispose 契约：Dispose 后不得再调用 Trigger()（Timer.Change 会抛回给调用方）；
++/// 在途回调可能晚于 Dispose 执行（Timer.Dispose 不排干已排队回调），重排路径有 ODE 兜底。
+ public sealed class BoundaryDebouncer : IDisposable
+ {
+     private readonly TimeSpan _window;
+     private readonly Action _fire;
+     private readonly System.Threading.Timer _timer;
++    private long _lastTriggerMs;    // 最近一次 Trigger 的 Environment.TickCount64（满窗判定基准）
+ 
+     public BoundaryDebouncer(TimeSpan window, Action fire)
+     {
+@@ -937,11 +959,30 @@ public sealed class BoundaryDebouncer : IDisposable
+             Timeout.Infinite, Timeout.Infinite);
+     }
+ 
+-    public void Trigger() => _timer.Change(_window, Timeout.InfiniteTimeSpan);
++    public void Trigger()
++    {
++        Interlocked.Exchange(ref _lastTriggerMs, Environment.TickCount64);
++        _timer.Change(_window, Timeout.InfiniteTimeSpan);
++    }
+ 
+     private void OnWindowElapsed()
+     {
+-        _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
++        // 距最近一次触发未满窗口 = 回调排队期间又有新触发（窗口已被重置）：按剩余时间重排、
++        // 本次不发出。此处绝不允许 Change(Infinite) 取消定时器——旧实现会把并发 Trigger 刚
++        // 重排的窗口一并取消，孤立触发被整体吞掉（池线程排队延迟即拉宽竞态窗口，SMTC 元数据
++        // 恰在系统忙碌时成簇到达）；任何 Trigger 都必须留下一次满窗评估。
++        long remainMs = (long)_window.TotalMilliseconds
++            - (Environment.TickCount64 - Interlocked.Read(ref _lastTriggerMs));
++        if (remainMs > 0)
++        {
++            try { _timer.Change(TimeSpan.FromMilliseconds(remainMs), Timeout.InfiniteTimeSpan); }
++            catch (ObjectDisposedException)
++            {
++                // Dispose 与在途回调并发：丢弃重排无语义损失（丢的只是关停期的尾沿）；
++                // 异常绝不能逃出线程池回调——未处理异常会直接终止进程
++            }
++            return;
++        }
+         _fire();
+     }
+ 
+@@ -952,12 +993,17 @@ public sealed class BoundaryDebouncer : IDisposable
+ /// a) 标题变化 = 换了视频/曲目；b) 时间轴大幅回跳 = 换项/跳转。
+ public static class SmtcHeuristics
+ {
++    /// 时间轴 5s 门槛（基线/回跳两处共用此常量，勿再内联魔法值）：
++    /// 基线口径「≥ 门槛」、回跳口径「> 门槛」（恰好 5s 不算），口径固定于此，
++    /// 边界由 BoundaryDebouncerTests 的边界/反例行钉死。
++    private static readonly TimeSpan JumpThreshold = TimeSpan.FromSeconds(5);
++
+     public static bool IsTitleChange(string lastTitle, string newTitle)
+         => lastTitle.Length > 0 && lastTitle != newTitle;
+ 
+     /// 需已有 ≥5s 的时间轴位置，且回跳 >5s 才算（避免起播/首帧的 0 值抖动误报）
+     public static bool IsPositionJumpBack(TimeSpan last, TimeSpan now)
+-        => last > TimeSpan.FromSeconds(5) && now + TimeSpan.FromSeconds(5) < last;
++        => last >= JumpThreshold && now + JumpThreshold < last;
+ }
+ ```
+ 
+@@ -973,6 +1019,8 @@ git add src/Agc/Audio/BoundaryDebouncer.cs tests/Agc.Tests/BoundaryDebouncerTest
+ git commit -m "feat: BoundaryDebouncer 触发合并与 SMTC 启发式纯函数"
+ ```
+ 
++> 注（2026-09-22 质量审查回写）：上方代码块已含审查修复——尾沿防抖时间戳余量法（消灭吞触发/多发两侧竞态）、Dispose 与在途回调竞态防护（catch ODE + Dispose 后禁调 Trigger 契约）、5s 门槛常量化与判据边界/反例行、真实时序测试等待口径（窗口/间距 ≥10× + 条件轮询等 fire + 稳定观察段；Task 8+ 的时序测试沿用此口径）。
++
+ ---
+ 
+ ### Task 7: SmtcSegmentSource（②）与 TFM 升级
+@@ -1020,14 +1068,22 @@ public sealed class SmtcSegmentSource : IDisposable
+ {
+     private readonly IAgcLogger _log;
+     private readonly BoundaryDebouncer _debouncer;
++    // 两字典被三条并发事件路径（会话变更/元数据/时间轴）读写，成对共 _sync 一锁整体互斥：
++    // Dictionary 并发写是结构性损坏（撕裂桶位、桶链成环挂死），不是丢更新类良性竞态——
++    // 「媒体 App 边播边关」时 Remove 与迟到事件的再插入正好交错，catch 只吞异常修不了集合状态
++    private readonly object _sync = new();
+     private readonly Dictionary<GlobalSystemMediaTransportControlsSession, string> _titles = new();
+     private readonly Dictionary<GlobalSystemMediaTransportControlsSession, TimeSpan> _positions = new();
++    // Attach 过的会话留档：Dispose 时逐一退订（只清字典覆盖不到 Dispose 时仍存活的会话）
++    private readonly List<GlobalSystemMediaTransportControlsSession> _attached = new();
+     private GlobalSystemMediaTransportControlsSessionManager? _mgr;
+ 
+     public event Action? BoundaryDetected;
+ 
+     public bool Available { get; private set; }
+ 
++    // 须在消息循环启动前构造（接线于 Application.Run 之前），勿移入 UI 事件：下方
++    // GetAwaiter().GetResult() 同步阻塞，消息循环运行中的 STA 线程上等 WinRT 异步有封锁死锁风险
+     public SmtcSegmentSource(IAgcLogger log)
+     {
+         _log = log;
+@@ -1055,24 +1111,33 @@ public sealed class SmtcSegmentSource : IDisposable
+         {
+             var live = sender.GetSessions().ToList();
+             var liveSet = live.ToHashSet();
+-            foreach (var stale in _titles.Keys.Where(k => !liveSet.Contains(k)).ToList())
++            lock (_sync)
+             {
+-                _titles.Remove(stale);
+-                _positions.Remove(stale);
++                foreach (var stale in _titles.Keys.Where(k => !liveSet.Contains(k)).ToList())
++                {
++                    _titles.Remove(stale);
++                    _positions.Remove(stale);
++                }
++                foreach (var s in live)
++                    if (!_titles.ContainsKey(s)) { Attach(s); _debouncer.Trigger(); }   // 新会话出现 = 新媒体源
+             }
+-            foreach (var s in live)
+-                if (!_titles.ContainsKey(s)) { Attach(s); _debouncer.Trigger(); }   // 新会话出现 = 新媒体源
+         }
+-        catch { /* 会话枚举竞态可忽略 */ }
++        catch { /* 会话枚举竞态可忽略（吞异常但不修复集合状态，故增删在 _sync 锁内） */ }
+     }
+ 
+-    // 消失的会话其事件订阅随对象生命周期自然失效，不显式退订（自用工具，泄漏面可忽略）
++    // 已消失会话不主动退订（自用工具，泄漏面可忽略）；但 Dispose 时逐一退订 Attach 过的会话，
++    // 否则存活会话的事件订阅会反向续命本对象、Dispose 后事件流继续 Trigger() 违反
++    // BoundaryDebouncer「Dispose 后不得再调用 Trigger()」契约
+     private void Attach(GlobalSystemMediaTransportControlsSession s)
+     {
+-        _titles[s] = "";
+-        _positions[s] = TimeSpan.Zero;
+-        s.MediaPropertiesChanged += OnMediaPropertiesChanged;
+-        s.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
++        lock (_sync)
++        {
++            _titles[s] = "";
++            _positions[s] = TimeSpan.Zero;
++            _attached.Add(s);
++            s.MediaPropertiesChanged += OnMediaPropertiesChanged;
++            s.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
++        }
+     }
+ 
+     private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession s,
+@@ -1084,29 +1149,54 @@ public sealed class SmtcSegmentSource : IDisposable
+         {
+             var props = await s.TryGetMediaPropertiesAsync();
+             string title = props.Title ?? "";
+-            if (_titles.TryGetValue(s, out var last) && SmtcHeuristics.IsTitleChange(last, title))
+-                _debouncer.Trigger();
+-            _titles[s] = title;
++            lock (_sync)
++            {
++                // 会话可能在 await 期间被清理（键已删）：仅键仍在（存活）才判读/回写，
++                // 否则会复活陈旧键（陈旧基线 + 泄漏，直到下次 SessionsChanged 才被修剪）
++                if (_titles.TryGetValue(s, out var last))
++                {
++                    if (SmtcHeuristics.IsTitleChange(last, title))
++                        _debouncer.Trigger();
++                    _titles[s] = title;
++                }
++            }
+         }
+-        catch { /* 元数据竞态可忽略 */ }
++        catch { /* 元数据竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内）；已知残余：
++                   两次请求完成序不保可能后写陈旧标题，1s 防抖 + 设计 §6 误报代价封顶，留待真机留意 */ }
+     }
+ 
+     private void OnTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession s,
+-        GlobalSystemMediaTransportControlsSessionTimelinePropertiesChangedEventArgs e)
++        TimelinePropertiesChangedEventArgs e)
+     {
+         try
+         {
+             var now = s.GetTimelineProperties().Position;
+-            if (_positions.TryGetValue(s, out var last) && SmtcHeuristics.IsPositionJumpBack(last, now))
+-                _debouncer.Trigger();
+-            _positions[s] = now;
++            lock (_sync)
++            {
++                // 迟到的事件回调可能落在会话清理之后：仅键仍在（存活）才判读/回写，勿复活陈旧键
++                if (_positions.TryGetValue(s, out var last))
++                {
++                    if (SmtcHeuristics.IsPositionJumpBack(last, now))
++                        _debouncer.Trigger();
++                    _positions[s] = now;
++                }
++            }
+         }
+-        catch { /* 时间轴竞态可忽略 */ }
++        catch { /* 时间轴竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内） */ }
+     }
+ 
+     public void Dispose()
+     {
+         if (_mgr != null) _mgr.SessionsChanged -= OnSessionsChanged;
++        lock (_sync)
++        {
++            foreach (var s in _attached)
++            {
++                s.MediaPropertiesChanged -= OnMediaPropertiesChanged;
++                s.TimelinePropertiesChanged -= OnTimelinePropertiesChanged;
++            }
++            _attached.Clear();
++        }
+         _debouncer.Dispose();
+     }
+ }
+@@ -1124,6 +1214,8 @@ git add src/Agc/Agc.csproj tests/Agc.Tests/Agc.Tests.csproj src/Agc/Audio/SmtcSe
+ git commit -m "feat: SMTC 媒体切换信号源（②）+ TFM 升级解锁 WinRT"
+ ```
+ 
++> 注（2026-09-22 质量审查回写）：上方代码块已含审查修复——两字典并发读写收进 `_sync` 单锁（`Dictionary` 结构性并发修改不可兜底，catch 只吞异常不修集合状态）、Attach 过的会话留档并在 Dispose 逐一退订（「Dispose 后不得再 Trigger」名实相符）、构造须在消息循环启动前的注释钉死（同步阻塞勿移入 UI 事件）、时间轴事件参数用短名 `TimelinePropertiesChangedEventArgs`（上方旧名 `GlobalSystemMediaTransportControlsSessionTimelinePropertiesChangedEventArgs` 编不过 CS0246，实名以 WinRT 投影为准）。另：Task 6 代码块中 SmtcHeuristics 门槛注释措辞（「双口径有意不对称」→「口径固定于此」）已同步；Task 10 Step 4 真机清单已补「播放中关闭媒体 App 再重开/连续快速切歌」用例（压 remove/re-insert 竞态与元数据乱序完成窗口）。元数据两次请求完成序不保的后写陈旧标题残余未修（1s 防抖 + 设计 §6 误报代价封顶），留待真机留意。
++
+ ---
+ 
+ ### Task 8: SessionSegmentSource（③）
+@@ -1255,6 +1347,8 @@ public sealed class SessionSegmentSource : IDisposable
+     private readonly object _lock = new();
+     private readonly System.Threading.Timer _timer;
+     private NAudio.CoreAudioApi.AudioSessionManager? _mgr;
++    private bool _faulted;                              // 故障记忆：只在「正常→故障」转换记一条日志
++    private volatile bool _disposed;
+ 
+     public event Action? BoundaryDetected;
+ 
+@@ -1264,7 +1358,7 @@ public sealed class SessionSegmentSource : IDisposable
+         _log = log;
+         _devices.DevicesChanged += OnDevicesChanged;
+         _timer = new System.Threading.Timer(_ => Poll(), null, pollMs, pollMs);
+-        _log.Info("session-watcher: started (200ms poll on CABLE Input)");
++        _log.Info("session-watcher: started (" + pollMs + "ms poll on CABLE Input)");
+     }
+ 
+     /// 设备变更后丢弃缓存的会话管理器（陈旧 COM 句柄），下轮重建
+@@ -1290,18 +1384,36 @@ public sealed class SessionSegmentSource : IDisposable
+                         s.State == AudioSessionState.AudioSessionStateActive));
+                 }
+                 boundary = _tracker.Observe(snapshot);
++                _faulted = false;                           // 恢复正常：允许下次故障再记一条
+             }
+-            catch
++            catch (Exception ex)
+             {
+                 _mgr = null;                                    // 陈旧 COM 句柄：丢弃缓存，下轮重建
++                // 故障可观测性只记「正常→故障」状态转换一条，不每次 catch 都记：
++                // COM 持续坏时 200ms 一条会刷爆日志，一条异常细节足够定位
++                if (!_faulted)
++                {
++                    _faulted = true;
++                    _log.Warning("session-watcher: session enumeration failed (" + ex.Message
++                        + "); cached session manager discarded, rebuilding next poll");
++                }
+                 return;
+             }
+         }
+-        if (boundary) BoundaryDetected?.Invoke();
++        // 派发前检查 _disposed：Timer.Dispose 不排干在途回调，Dispose 后不得再驱动下游
++        //（同 SmtcSegmentSource 的关停契约）。
++        // 订阅者回调异常也不得逃出线程池 Timer 回调（未处理异常会直接终止进程）：
++        // 吞掉保进程存活，边界信号尽力而为，宁丢一次边界（同 BoundaryDebouncer）
++        if (boundary && !_disposed)
++        {
++            try { BoundaryDetected?.Invoke(); }
++            catch { /* 订阅者异常吞掉：宁丢一次边界，不把全进程陪葬 */ }
++        }
+     }
+ 
+     public void Dispose()
+     {
++        _disposed = true;                           // 先立标志再停 Timer：在途回调见标志即不再派发
+         _timer.Dispose();
+         _devices.DevicesChanged -= OnDevicesChanged;
+     }
+@@ -1576,6 +1688,8 @@ Expected: 发布成功（含 WinRT 投影不缺依赖）
+ 6. 播放中来微信/系统通知 → 评估 ③ 的打扰程度，决定是否默认关闭；
+ 7. 设置中关闭「分段调音」→ 与旧版实时模式 A/B 对比（应逐条一致）；
+ 8. 设置保存后立即生效，无需重启。
++9. 播放中直接关闭媒体 App 再重开、连续快速切歌 → 针对性压 SMTC 会话 remove/re-insert 竞态窗口与元数据乱序完成（Task 7 审查修复的残余暴露面），确认无漏报/误报累积。
++10. 播放中切换默认输出设备、反复插拔声卡 → 观察会话枚举瞬时空表是否剪光基线、把在播会话全当「新起播」误触发一次（Task 8 审查 Minor 3 残余暴露面），有数据再决定是否加壳层毛刺过滤（上轮非空本轮空则跳过一轮）。
+ 
+ - [ ] **Step 5: 提交**
+ 
+diff --git a/docs/superpowers/specs/2026-09-22-agc-segment-mode-design.md b/docs/superpowers/specs/2026-09-22-agc-segment-mode-design.md
+index 54716c2..93dccbf 100644
+--- a/docs/superpowers/specs/2026-09-22-agc-segment-mode-design.md
++++ b/docs/superpowers/specs/2026-09-22-agc-segment-mode-design.md
+@@ -90,7 +90,7 @@ Listening ──静音累计 ≥ N 秒──▶ Armed ──恢复有声（+5 dB
+ - 布局沿用 `SettingsWindow` 纵向流式面板：主复选 + 三个子项（勾选分段调音才可用，否则置灰）。
+ - 状态栏增加当前段状态（Listening/Armed/Active/Frozen）便于体验调试。
+ - 保存即热生效（下次边界判定用新参数，无需重启）。
+-- 活跃期时长 T=5s 定为 `SegmentGate` 常量，不进设置（需要时再暴露）。
++- 活跃期时长 T=5s 定为 `SegmentGate` 常量，不进设置（需要时再暴露）。实现落点为 `SegmentGateOptions.HeadWindowSec` 公有字段（仅供测试/调参，不进设置 UI）。
+ 
+ ## 6. 边界情况
+ 
+@@ -98,7 +98,7 @@ Listening ──静音累计 ≥ N 秒──▶ Armed ──恢复有声（+5 dB
+ |---|---|
+ | 段本身是安静内容（轻音乐） | 活跃期照常归位后冻结；静音门限只判"无声"，安静内容不误锁 |
+ | 段不足 5s（短音效连发） | 间隙 < N 且无 ②③ 事件的短音效视为同一段不重调；若确被判为新段且段长不足 5s，活跃期被下一段覆盖重新计时，行为接近实时模式 |
+-| 无缝连播且 ②③ 均未报 | 漏判（已知局限）：沿用上一段增益直到下一个可判边界；靠调大 N / 启用 SMTC 改善 |
++| 无缝连播且 ②③ 均未报 | 漏判（已知局限）：沿用上一段增益直到下一个可判边界；靠调小 N / 启用 SMTC 改善（权衡方向：误判调大 N、漏判调小 N） |
+ | 双窗口同时出声、第二个起播 | 混合流无间隙 → ①③漏，②若报媒体变更则重调；否则维持。平台限制，README 注明 |
+ | SMTC 误报 | 代价 = 一次多余活跃期归位（~5s 后冻结），无持续副作用；关 ② 即可 |
+ | 通知声触发 ③ | 同上；介意则关 ③ |
+diff --git a/src/Agc/Agc.csproj b/src/Agc/Agc.csproj
+index 5b3a086..26f8d98 100644
+--- a/src/Agc/Agc.csproj
++++ b/src/Agc/Agc.csproj
+@@ -2,7 +2,8 @@
+   <PropertyGroup>
+     <!-- WinExe：GUI 子系统。用 Exe 会编译成控制台程序，开机自启时必然弹出黑窗口。 -->
+     <OutputType>WinExe</OutputType>
+-    <TargetFramework>net8.0-windows</TargetFramework>
++    <!-- windows10.0.19041.0：解锁 WinRT 投影（Windows.Media.Control / SMTC），需 .NET 8 SDK -->
++    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+     <UseWindowsForms>true</UseWindowsForms>
+     <Nullable>enable</Nullable>
+     <ImplicitUsings>enable</ImplicitUsings>
+diff --git a/src/Agc/App/SettingsWindow.cs b/src/Agc/App/SettingsWindow.cs
+index bbaf592..0a02bdd 100644
+--- a/src/Agc/App/SettingsWindow.cs
++++ b/src/Agc/App/SettingsWindow.cs
+@@ -26,15 +26,26 @@ public sealed class SettingsWindow : Form
+     private CheckBox _logCheck = null!;
+     private Button _setDefaultBtn = null!;
+     private Button _saveBtn = null!;
++    private CheckBox _segmentCheck = null!;
++    private Label _gapLabel = null!;
++    private NumericUpDown _gapInput = null!;
++    private Label _gateLabel = null!;
++    private NumericUpDown _gateInput = null!;
++    private CheckBox _smtcCheck = null!;
++    private CheckBox _sessionCheck = null!;
++    private readonly SmtcSegmentSource _smtcSource;
++    private readonly SessionSegmentSource _sessionSource;
+ 
+     public SettingsWindow(AgcConfig config, string configPath, DeviceManager devices,
+-        Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, TrayApp tray)
++        Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, TrayApp tray,
++        SmtcSegmentSource smtcSource, SessionSegmentSource sessionSource)
+     {
+         _config = config; _configPath = configPath; _devices = devices;
+         _pipeline = pipeline; _engine = engine; _volumeBinding = volumeBinding; _tray = tray;
++        _smtcSource = smtcSource; _sessionSource = sessionSource;
+ 
+         Text = "AGC 设置";
+-        ClientSize = new Size(420, 380);
++        ClientSize = new Size(420, 560);
+         FormBorderStyle = FormBorderStyle.FixedDialog;
+         MaximizeBox = false; MinimizeBox = false;
+         StartPosition = FormStartPosition.CenterScreen;
+@@ -89,6 +100,54 @@ public sealed class SettingsWindow : Form
+         layout.Controls.Add(_lowNotifyCheck);
+         layout.Controls.Add(_logCheck);
+ 
++        // —— 分段调音 ——
++        _segmentCheck = new CheckBox
++        {
++            Text = "分段调音（每段音频开始时调一次，之后保持）",
++            Checked = _config.SegmentModeEnabled, AutoSize = true
++        };
++        _segmentCheck.CheckedChanged += (_, _) => UpdateSegmentChildEnabled();
++        layout.Controls.Add(_segmentCheck);
++
++        _gapLabel = new Label { Text = "静音持续（秒）≥ N 视作新段（3-60）", AutoSize = true };
++        _gapInput = new NumericUpDown
++        {
++            Minimum = 3, Maximum = 60, DecimalPlaces = 0,
++            Value = (decimal)Math.Clamp(_config.SegmentSilenceGapSec, 3, 60), Width = 80
++        };
++        layout.Controls.Add(_gapLabel);
++        layout.Controls.Add(_gapInput);
++
++        _gateLabel = new Label { Text = "静音电平门限（LUFS，-80 ~ -40）", AutoSize = true };
++        _gateInput = new NumericUpDown
++        {
++            Minimum = -80, Maximum = -40, DecimalPlaces = 0,
++            Value = (decimal)Math.Clamp(_config.SegmentSilenceGateLufs, -80, -40), Width = 80
++        };
++        layout.Controls.Add(_gateLabel);
++        layout.Controls.Add(_gateInput);
++
++        _smtcCheck = new CheckBox
++        {
++            Text = "媒体切换检测（SMTC，覆盖无缝连播）",
++            Checked = _config.SegmentUseSmtc, AutoSize = true
++        };
++        if (!_smtcSource.Available)
++        {
++            _smtcCheck.Enabled = false;
++            _smtcCheck.Text += "（本机不可用）";
++        }
++        layout.Controls.Add(_smtcCheck);
++
++        _sessionCheck = new CheckBox
++        {
++            Text = "应用起播检测（会话事件）",
++            Checked = _config.SegmentUseSessionEvents, AutoSize = true
++        };
++        layout.Controls.Add(_sessionCheck);
++
++        UpdateSegmentChildEnabled();
++
+         // 保存/关闭
+         _saveBtn = new Button { Text = "保存", Width = 100, AutoSize = false, Height = 30 };
+         _saveBtn.Click += (_, _) => Save();
+@@ -111,9 +170,30 @@ public sealed class SettingsWindow : Form
+         string state = snap.Enabled ? "自动" : "已暂停";
+         string clampHint = snap.AtPositiveClamp
+             ? "\n提示：已达增益上限 +15 dB，建议调高系统音量。" : "";
++        string seg = _pipeline.Gate.Enabled
++            ? "    段状态：" + SegmentStateText(snap.SegmentState)
++            : "    段状态：实时模式";
+         _statusLabel.Text =
+             $"状态：{state}    响度：{FormatLufs(snap.MomentaryLufs)} LUFS（短时 {FormatLufs(snap.ShortTermLufs)}）" +
+-            $"\n增益：{snap.GainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + clampHint;
++            $"\n增益：{snap.GainDb:F1} dB    集成：{FormatLufs(snap.IntegratedLufs)} LUFS" + seg + clampHint;
++    }
++
++    private static string SegmentStateText(SegmentState s) => s switch
++    {
++        SegmentState.Listening => "监听中",
++        SegmentState.Armed => "待起始",
++        SegmentState.Active => "活跃期（调音中）",
++        SegmentState.Frozen => "冻结（保持）",
++        _ => s.ToString()
++    };
++
++    private void UpdateSegmentChildEnabled()
++    {
++        bool on = _segmentCheck.Checked;
++        _gapLabel.Enabled = _gapInput.Enabled = on;
++        _gateLabel.Enabled = _gateInput.Enabled = on;
++        _smtcCheck.Enabled = on && _smtcSource.Available;
++        _sessionCheck.Enabled = on;
+     }
+ 
+     private string FormatVolume()
+@@ -134,6 +214,18 @@ public sealed class SettingsWindow : Form
+         _config.Autostart = _autostartCheck.Checked;
+         _config.LowVolumeNotify = _lowNotifyCheck.Checked;
+         _config.LoggingEnabled = _logCheck.Checked;
++        _config.SegmentModeEnabled = _segmentCheck.Checked;
++        _config.SegmentSilenceGapSec = (double)_gapInput.Value;
++        _config.SegmentSilenceGateLufs = (double)_gateInput.Value;
++        _config.SegmentUseSmtc = _smtcCheck.Checked;
++        _config.SegmentUseSessionEvents = _sessionCheck.Checked;
++        // 热生效：直写运行中的段状态机选项（下次边界判定即用新参数，无需重启）
++        var opt = _pipeline.Gate.Options;
++        opt.Enabled = _config.SegmentModeEnabled;
++        opt.SilenceGapSec = _config.SegmentSilenceGapSec;
++        opt.SilenceGateLufs = _config.SegmentSilenceGateLufs;
++        opt.UseSmtc = _config.SegmentUseSmtc;
++        opt.UseSessionEvents = _config.SegmentUseSessionEvents;
+         ConfigStore.Save(_configPath, _config);
+         Autostart.Apply(_config.Autostart);
+         MessageBox.Show("已保存", "AGC");
+diff --git a/src/Agc/App/TrayApp.cs b/src/Agc/App/TrayApp.cs
+index cdf0624..7600230 100644
+--- a/src/Agc/App/TrayApp.cs
++++ b/src/Agc/App/TrayApp.cs
+@@ -16,16 +16,20 @@ public sealed class TrayApp : ApplicationContext
+     private readonly AudioEngine _engine;
+     private readonly SystemVolumeBinding _volumeBinding;
+     private readonly IAgcLogger _log;
++    private readonly SmtcSegmentSource _smtcSource;
++    private readonly SessionSegmentSource _sessionSource;
+ 
+     private readonly NotifyIcon _icon;
+     private bool _paused;
+     private bool _lowVolumeNotified;
+ 
+     public TrayApp(AgcConfig config, string configPath, DeviceManager devices,
+-        Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, IAgcLogger log)
++        Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, IAgcLogger log,
++        SmtcSegmentSource smtcSource, SessionSegmentSource sessionSource)
+     {
+         _config = config; _configPath = configPath; _devices = devices;
+         _pipeline = pipeline; _engine = engine; _volumeBinding = volumeBinding; _log = log;
++        _smtcSource = smtcSource; _sessionSource = sessionSource;
+ 
+         _icon = new NotifyIcon
+         {
+@@ -63,7 +67,8 @@ public sealed class TrayApp : ApplicationContext
+     {
+         if (_settingsWindow == null || _settingsWindow.IsDisposed)
+         {
+-            _settingsWindow = new SettingsWindow(_config, _configPath, _devices, _pipeline, _engine, _volumeBinding, this);
++            _settingsWindow = new SettingsWindow(_config, _configPath, _devices, _pipeline, _engine,
++                _volumeBinding, this, _smtcSource, _sessionSource);
+             _settingsWindow.Show();
+         }
+         else { _settingsWindow.BringToFront(); }
+diff --git a/src/Agc/Audio/BoundaryDebouncer.cs b/src/Agc/Audio/BoundaryDebouncer.cs
+new file mode 100644
+index 0000000..8ca6c99
+--- /dev/null
++++ b/src/Agc/Audio/BoundaryDebouncer.cs
+@@ -0,0 +1,78 @@
++namespace Agc.Audio;
++
++/// 触发合并：Trigger() 重置窗口；窗口内无新触发才真正发出一次回调。
++/// SMTC 换项常伴随多个元数据事件（标题/时间轴/播放状态），合并为一次段边界。
++/// 线程契约：Trigger() 任意线程可调（SMTC 事件线程），回调跑在线程池上，两者天然并发。
++/// 满窗判定用 TickCount64 时间戳余量法（尾沿防抖）：回调醒来距最近一次触发未满窗口就按
++/// 剩余时间重排、不发出，满窗才 _fire()——「吞触发」（取消并发 Trigger 刚重排的窗口）与
++/// 「多发」两个竞态方向都关闭；残余的「触发恰落在发出时刻」顶多多发一次，代价有界
++///（设计 §6：SMTC 误报 = 一次多余活跃期归位，无持续副作用）。
++/// Dispose 契约：Dispose 后不得再调用 Trigger()（Timer.Change 会抛回给调用方）；
++/// 在途回调可能晚于 Dispose 执行（Timer.Dispose 不排干已排队回调），重排路径有 ODE 兜底。
++public sealed class BoundaryDebouncer : IDisposable
++{
++    private readonly TimeSpan _window;
++    private readonly Action _fire;
++    private readonly System.Threading.Timer _timer;
++    private long _lastTriggerMs;    // 最近一次 Trigger 的 Environment.TickCount64（满窗判定基准）
++
++    public BoundaryDebouncer(TimeSpan window, Action fire)
++    {
++        // 构造即校验负窗口：否则错误推迟到首次 Trigger 的 Timer.Change 才抛，现场远离原因
++        //（-1ms 更是被当作 Infinite 静默永不触发）——含 Timeout.InfiniteTimeSpan 一律拒绝
++        ArgumentOutOfRangeException.ThrowIfNegative(window.Ticks, nameof(window));
++        _window = window;
++        _fire = fire;
++        _timer = new System.Threading.Timer(_ => OnWindowElapsed(), null,
++            Timeout.Infinite, Timeout.Infinite);
++    }
++
++    public void Trigger()
++    {
++        Interlocked.Exchange(ref _lastTriggerMs, Environment.TickCount64);
++        _timer.Change(_window, Timeout.InfiniteTimeSpan);
++    }
++
++    private void OnWindowElapsed()
++    {
++        // 距最近一次触发未满窗口 = 回调排队期间又有新触发（窗口已被重置）：按剩余时间重排、
++        // 本次不发出。此处绝不允许 Change(Infinite) 取消定时器——旧实现会把并发 Trigger 刚
++        // 重排的窗口一并取消，孤立触发被整体吞掉（池线程排队延迟即拉宽竞态窗口，SMTC 元数据
++        // 恰在系统忙碌时成簇到达）；任何 Trigger 都必须留下一次满窗评估。
++        long remainMs = (long)_window.TotalMilliseconds
++            - (Environment.TickCount64 - Interlocked.Read(ref _lastTriggerMs));
++        if (remainMs > 0)
++        {
++            try { _timer.Change(TimeSpan.FromMilliseconds(remainMs), Timeout.InfiniteTimeSpan); }
++            catch (ObjectDisposedException)
++            {
++                // Dispose 与在途回调并发：丢弃重排无语义损失（丢的只是关停期的尾沿）；
++                // 异常绝不能逃出线程池回调——未处理异常会直接终止进程
++            }
++            return;
++        }
++        // _fire() 是订阅者回调，异常同样不得逃出线程池回调（未处理异常会直接终止进程）：
++        // 吞掉保进程存活，边界信号本就尽力而为（丢一次代价有界，见类注）
++        try { _fire(); }
++        catch { /* 订阅者异常吞掉：宁丢一次边界，不把全进程陪葬 */ }
++    }
++
++    public void Dispose() => _timer.Dispose();
++}
++
++/// SMTC 媒体项变更的启发式判据（纯函数，可单测）：
++/// a) 标题变化 = 换了视频/曲目；b) 时间轴大幅回跳 = 换项/跳转。
++public static class SmtcHeuristics
++{
++    /// 时间轴 5s 门槛（基线/回跳两处共用此常量，勿再内联魔法值）：
++    /// 基线口径「≥ 门槛」、回跳口径「> 门槛」（恰好 5s 不算），口径固定于此，
++    /// 边界由 BoundaryDebouncerTests 的边界/反例行钉死。
++    private static readonly TimeSpan JumpThreshold = TimeSpan.FromSeconds(5);
++
++    public static bool IsTitleChange(string lastTitle, string newTitle)
++        => lastTitle.Length > 0 && lastTitle != newTitle;
++
++    /// 需已有 ≥5s 的时间轴位置，且回跳 >5s 才算（避免起播/首帧的 0 值抖动误报）
++    public static bool IsPositionJumpBack(TimeSpan last, TimeSpan now)
++        => last >= JumpThreshold && now + JumpThreshold < last;
++}
+diff --git a/src/Agc/Audio/SessionSegmentSource.cs b/src/Agc/Audio/SessionSegmentSource.cs
+new file mode 100644
+index 0000000..5d6e176
+--- /dev/null
++++ b/src/Agc/Audio/SessionSegmentSource.cs
+@@ -0,0 +1,120 @@
++using NAudio.CoreAudioApi.Interfaces;
++using Agc.Infrastructure;
++
++namespace Agc.Audio;
++
++/// 会话活性差异纯逻辑：新出现的 Active 会话、或 Inactive→Active = 应用起播边界。
++/// 首轮快照只建基线（AGC 启动时已在播放的声音不触发边界，由 gate 的 Listening 规则接管）。
++public sealed class SessionActivityTracker
++{
++    private readonly Dictionary<string, bool> _known = new();   // 会话实例 ID → 是否 Active
++    private bool _baselined;
++
++    /// 报告本轮会话快照（id, active）；返回是否应触发边界。
++    public bool Observe(IEnumerable<KeyValuePair<string, bool>> snapshot)
++    {
++        bool boundary = false;
++        var seen = new HashSet<string>();
++        foreach (var kv in snapshot)
++        {
++            seen.Add(kv.Key);
++            if (_known.TryGetValue(kv.Key, out bool was))
++            {
++                if (kv.Value && !was) boundary = true;          // Inactive → Active：应用起播
++            }
++            else if (_baselined && kv.Value)
++            {
++                boundary = true;                                // 新出现的 Active 会话
++            }
++            _known[kv.Key] = kv.Value;
++        }
++        foreach (var stale in _known.Keys.Where(k => !seen.Contains(k)).ToList())
++            _known.Remove(stale);
++        if (!_baselined) { _baselined = true; return false; }
++        return boundary;
++    }
++}
++
++/// ③ WASAPI 会话起播 → “新音频开始” 边界信号。
++/// 200ms 轮询 CABLE Input 渲染端点上的会话表（轮询而非 COM 事件回调：规避本项目已知的
++/// 共享枚举器陈旧 COM 状态问题，200ms 延迟对 5s 段头窗口无感）。
++/// 已知噪声：微信/系统提示音的会话也会激活（会话级无法分辨内容），介意可在设置中关闭本信号源。
++public sealed class SessionSegmentSource : IDisposable
++{
++    private readonly DeviceManager _devices;
++    private readonly IAgcLogger _log;
++    private readonly SessionActivityTracker _tracker = new();
++    private readonly object _lock = new();
++    private readonly System.Threading.Timer _timer;
++    private NAudio.CoreAudioApi.AudioSessionManager? _mgr;
++    private bool _faulted;                              // 故障记忆：只在「正常→故障」转换记一条日志
++    private volatile bool _disposed;
++
++    public event Action? BoundaryDetected;
++
++    public SessionSegmentSource(DeviceManager devices, IAgcLogger log, int pollMs = 200)
++    {
++        _devices = devices;
++        _log = log;
++        _devices.DevicesChanged += OnDevicesChanged;
++        _timer = new System.Threading.Timer(_ => Poll(), null, pollMs, pollMs);
++        _log.Info("session-watcher: started (" + pollMs + "ms poll on CABLE Input)");
++    }
++
++    /// 设备变更后丢弃缓存的会话管理器（陈旧 COM 句柄），下轮重建
++    private void OnDevicesChanged() { lock (_lock) _mgr = null; }
++
++    private void Poll()
++    {
++        bool boundary;
++        lock (_lock)
++        {
++            try
++            {
++                _mgr ??= _devices.GetVirtualCableRenderDevice()?.AudioSessionManager;
++                if (_mgr == null) return;                       // 声卡不在：跳过，心跳恢复后继续
++                _mgr.RefreshSessions();
++                var snapshot = new List<KeyValuePair<string, bool>>();
++                var sessions = _mgr.Sessions;
++                for (int i = 0; i < sessions.Count; i++)
++                {
++                    var s = sessions[i];
++                    snapshot.Add(new KeyValuePair<string, bool>(
++                        s.GetSessionInstanceIdentifier,
++                        s.State == AudioSessionState.AudioSessionStateActive));
++                }
++                boundary = _tracker.Observe(snapshot);
++                _faulted = false;                           // 恢复正常：允许下次故障再记一条
++            }
++            catch (Exception ex)
++            {
++                _mgr = null;                                    // 陈旧 COM 句柄：丢弃缓存，下轮重建
++                // 故障可观测性只记「正常→故障」状态转换一条，不每次 catch 都记：
++                // COM 持续坏时 200ms 一条会刷爆日志，一条异常细节足够定位
++                if (!_faulted)
++                {
++                    _faulted = true;
++                    _log.Warning("session-watcher: session enumeration failed (" + ex.Message
++                        + "); cached session manager discarded, rebuilding next poll");
++                }
++                return;
++            }
++        }
++        // 派发前检查 _disposed：Timer.Dispose 不排干在途回调，Dispose 后不得再驱动下游
++        //（同 SmtcSegmentSource 的关停契约）。
++        // 订阅者回调异常也不得逃出线程池 Timer 回调（未处理异常会直接终止进程）：
++        // 吞掉保进程存活，边界信号尽力而为，宁丢一次边界（同 BoundaryDebouncer）
++        if (boundary && !_disposed)
++        {
++            try { BoundaryDetected?.Invoke(); }
++            catch { /* 订阅者异常吞掉：宁丢一次边界，不把全进程陪葬 */ }
++        }
++    }
++
++    public void Dispose()
++    {
++        _disposed = true;                           // 先立标志再停 Timer：在途回调见标志即不再派发
++        _timer.Dispose();
++        _devices.DevicesChanged -= OnDevicesChanged;
++    }
++}
+diff --git a/src/Agc/Audio/SmtcSegmentSource.cs b/src/Agc/Audio/SmtcSegmentSource.cs
+new file mode 100644
+index 0000000..f618795
+--- /dev/null
++++ b/src/Agc/Audio/SmtcSegmentSource.cs
+@@ -0,0 +1,145 @@
++using Windows.Media.Control;
++using Agc.Infrastructure;
++
++namespace Agc.Audio;
++
++/// ② SMTC 媒体项变更 → “新音频开始” 边界信号（覆盖无缝连播、多窗口起播）。
++/// 判据（SmtcHeuristics，1s 防抖合并）：新会话出现 / 标题变化 / 时间轴大幅回跳。
++/// WinRT 不可用时 Available=false：设置窗置灰开关，其余信号源照常（降级不报错）。
++/// 已知误报代价：一次多余活跃期归位（~5s 后冻结），无持续副作用。
++public sealed class SmtcSegmentSource : IDisposable
++{
++    private readonly IAgcLogger _log;
++    private readonly BoundaryDebouncer _debouncer;
++    // 两字典被三条并发事件路径（会话变更/元数据/时间轴）读写，成对共 _sync 一锁整体互斥：
++    // Dictionary 并发写是结构性损坏（撕裂桶位、桶链成环挂死），不是丢更新类良性竞态——
++    // 「媒体 App 边播边关」时 Remove 与迟到事件的再插入正好交错，catch 只吞异常修不了集合状态
++    private readonly object _sync = new();
++    private readonly Dictionary<GlobalSystemMediaTransportControlsSession, string> _titles = new();
++    private readonly Dictionary<GlobalSystemMediaTransportControlsSession, TimeSpan> _positions = new();
++    // Attach 过的会话留档：Dispose 时逐一退订（只清字典覆盖不到 Dispose 时仍存活的会话）
++    private readonly List<GlobalSystemMediaTransportControlsSession> _attached = new();
++    private GlobalSystemMediaTransportControlsSessionManager? _mgr;
++
++    public event Action? BoundaryDetected;
++
++    public bool Available { get; private set; }
++
++    // 须在消息循环启动前构造（接线于 Application.Run 之前），勿移入 UI 事件：下方
++    // GetAwaiter().GetResult() 同步阻塞，消息循环运行中的 STA 线程上等 WinRT 异步有封锁死锁风险
++    public SmtcSegmentSource(IAgcLogger log)
++    {
++        _log = log;
++        _debouncer = new BoundaryDebouncer(TimeSpan.FromSeconds(1), () => BoundaryDetected?.Invoke());
++        try
++        {
++            _mgr = GlobalSystemMediaTransportControlsSessionManager.RequestAsync()
++                .GetAwaiter().GetResult();
++            _mgr.SessionsChanged += OnSessionsChanged;
++            foreach (var s in _mgr.GetSessions()) Attach(s);
++            Available = true;
++            _log.Info("smtc: media session source started");
++        }
++        catch (Exception ex)
++        {
++            Available = false;
++            _log.Warning("smtc: unavailable (" + ex.Message + "); media-change detection disabled");
++        }
++    }
++
++    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender,
++        SessionsChangedEventArgs args)
++    {
++        try
++        {
++            var live = sender.GetSessions().ToList();
++            var liveSet = live.ToHashSet();
++            lock (_sync)
++            {
++                foreach (var stale in _titles.Keys.Where(k => !liveSet.Contains(k)).ToList())
++                {
++                    _titles.Remove(stale);
++                    _positions.Remove(stale);
++                }
++                foreach (var s in live)
++                    if (!_titles.ContainsKey(s)) { Attach(s); _debouncer.Trigger(); }   // 新会话出现 = 新媒体源
++            }
++        }
++        catch { /* 会话枚举竞态可忽略（吞异常但不修复集合状态，故增删在 _sync 锁内） */ }
++    }
++
++    // 已消失会话不主动退订（自用工具，泄漏面可忽略）；但 Dispose 时逐一退订 Attach 过的会话，
++    // 否则存活会话的事件订阅会反向续命本对象、Dispose 后事件流继续 Trigger() 违反
++    // BoundaryDebouncer「Dispose 后不得再调用 Trigger()」契约
++    private void Attach(GlobalSystemMediaTransportControlsSession s)
++    {
++        lock (_sync)
++        {
++            _titles[s] = "";
++            _positions[s] = TimeSpan.Zero;
++            _attached.Add(s);
++            s.MediaPropertiesChanged += OnMediaPropertiesChanged;
++            s.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
++        }
++    }
++
++    private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession s,
++        MediaPropertiesChangedEventArgs e) => _ = UpdateTitleAsync(s);
++
++    private async Task UpdateTitleAsync(GlobalSystemMediaTransportControlsSession s)
++    {
++        try
++        {
++            var props = await s.TryGetMediaPropertiesAsync();
++            string title = props.Title ?? "";
++            lock (_sync)
++            {
++                // 会话可能在 await 期间被清理（键已删）：仅键仍在（存活）才判读/回写，
++                // 否则会复活陈旧键（陈旧基线 + 泄漏，直到下次 SessionsChanged 才被修剪）
++                if (_titles.TryGetValue(s, out var last))
++                {
++                    if (SmtcHeuristics.IsTitleChange(last, title))
++                        _debouncer.Trigger();
++                    _titles[s] = title;
++                }
++            }
++        }
++        catch { /* 元数据竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内）；已知残余：
++                   两次请求完成序不保可能后写陈旧标题，1s 防抖 + 设计 §6 误报代价封顶，留待真机留意 */ }
++    }
++
++    private void OnTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession s,
++        TimelinePropertiesChangedEventArgs e)
++    {
++        try
++        {
++            var now = s.GetTimelineProperties().Position;
++            lock (_sync)
++            {
++                // 迟到的事件回调可能落在会话清理之后：仅键仍在（存活）才判读/回写，勿复活陈旧键
++                if (_positions.TryGetValue(s, out var last))
++                {
++                    if (SmtcHeuristics.IsPositionJumpBack(last, now))
++                        _debouncer.Trigger();
++                    _positions[s] = now;
++                }
++            }
++        }
++        catch { /* 时间轴竞态可忽略（吞异常但不修复集合状态，故读改写在 _sync 锁内） */ }
++    }
++
++    public void Dispose()
++    {
++        if (_mgr != null) _mgr.SessionsChanged -= OnSessionsChanged;
++        lock (_sync)
++        {
++            foreach (var s in _attached)
++            {
++                s.MediaPropertiesChanged -= OnMediaPropertiesChanged;
++                s.TimelinePropertiesChanged -= OnTimelinePropertiesChanged;
++            }
++            _attached.Clear();
++        }
++        _debouncer.Dispose();
++    }
++}
+diff --git a/src/Agc/Config/AgcConfig.cs b/src/Agc/Config/AgcConfig.cs
+index 6ff34c6..463b843 100644
+--- a/src/Agc/Config/AgcConfig.cs
++++ b/src/Agc/Config/AgcConfig.cs
+@@ -9,4 +9,11 @@ public sealed class AgcConfig
+     public bool LowVolumeNotify { get; set; } = true;
+     public bool LoggingEnabled { get; set; } = true;
+     public bool FirstRunCompleted { get; set; } = false;
++
++    // —— 分段调音（Segment Mode）：每段音频开始时调一次，之后增益冻结 ——
++    public bool SegmentModeEnabled { get; set; } = true;
++    public double SegmentSilenceGapSec { get; set; } = 10;
++    public double SegmentSilenceGateLufs { get; set; } = -60;
++    public bool SegmentUseSmtc { get; set; } = true;
++    public bool SegmentUseSessionEvents { get; set; } = true;
+ }
+diff --git a/src/Agc/Config/ConfigStore.cs b/src/Agc/Config/ConfigStore.cs
+index 9300ffa..962dc51 100644
+--- a/src/Agc/Config/ConfigStore.cs
++++ b/src/Agc/Config/ConfigStore.cs
+@@ -51,5 +51,7 @@ public static class ConfigStore
+     private static void Clamp(AgcConfig cfg)
+     {
+         cfg.TargetLufs = Math.Clamp(cfg.TargetLufs, -30, -8);
++        cfg.SegmentSilenceGapSec = Math.Clamp(cfg.SegmentSilenceGapSec, 3, 60);
++        cfg.SegmentSilenceGateLufs = Math.Clamp(cfg.SegmentSilenceGateLufs, -80, -40);
+     }
+ }
+diff --git a/src/Agc/Dsp/GainController.cs b/src/Agc/Dsp/GainController.cs
+index da8a289..0790662 100644
+--- a/src/Agc/Dsp/GainController.cs
++++ b/src/Agc/Dsp/GainController.cs
+@@ -79,7 +79,7 @@ public sealed class GainController
+     /// 不 windup，过冲≈速率×窗滞（≤12 LU）也由 PeakLimiter 兜底。
+     public (double TargetDb, double MaxRateDbPerSec) Update(
+         double momentaryLufs, double shortTermLufs, double integratedLufs,
+-        double actualGainDb, double elapsedSeconds)
++        double actualGainDb, double elapsedSeconds, bool frozenHold = false)
+     {
+         double diff;
+         double rate = _o.SlowRateDbPerSec;
+@@ -94,6 +94,12 @@ public sealed class GainController
+             _transitionUntil = elapsedSeconds + TransitionSec;
+         }
+ 
++        // 分段模式冻结期：目标锁死在当前实际增益、速率 0（内容响度波动不驱动增益）。
++        // 唯一例外：用户目标变化（拖系统音量）后的快速跟随窗口内照常调整——用户指令必须
++        // 跟手；窗口到期自动重新冻结。
++        if (frozenHold && elapsedSeconds >= _transitionUntil)
++            return (current, 0.0);
++
+         // 静音：连续 < -70 LUFS 持续 10s → 保持当前增益（零速率），并标记集成窗口重置
+         // （NaN 与 -Inf 的处理：NaN < -70 为 false → 视为非静音；-Inf < -70 为 true → 静音）
+         bool silent = momentaryLufs < _o.SilenceLufs;
+diff --git a/src/Agc/Dsp/Pipeline.cs b/src/Agc/Dsp/Pipeline.cs
+index 2e436d5..df5324e 100644
+--- a/src/Agc/Dsp/Pipeline.cs
++++ b/src/Agc/Dsp/Pipeline.cs
+@@ -4,6 +4,7 @@ public struct PipelineStats
+ {
+     public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb, TargetDb;
+     public bool Enabled, AtPositiveClamp, IsSilent, Muted;
++    public SegmentState SegmentState;
+ }
+ 
+ public sealed class Pipeline
+@@ -12,6 +13,7 @@ public sealed class Pipeline
+     private readonly GainController _controller;
+     private readonly GainSmoother _smoother;
+     private readonly PeakLimiter _limiter;
++    private readonly SegmentGate _gate;
+     private readonly double _tickPeriod;
+ 
+     // 跨线程共享（音频线程写/读、控制线程写），一律用 Volatile 操作
+@@ -22,13 +24,22 @@ public sealed class Pipeline
+     private double _elapsed;
+     private double _snapMomentary, _snapShort, _snapIntegrated, _snapGain, _snapTarget;
+     private bool _snapClamp, _snapSilent;
++    private int _snapSegmentState;
+ 
+-    public Pipeline(LoudnessMeter meter, GainController controller, GainSmoother smoother, PeakLimiter limiter)
++    public Pipeline(LoudnessMeter meter, GainController controller, GainSmoother smoother,
++        PeakLimiter limiter, SegmentGate gate)
+     {
+         _meter = meter; _controller = controller; _smoother = smoother; _limiter = limiter;
++        _gate = gate;
+         _tickPeriod = 0.1;
+     }
+ 
++    /// 设置窗热改分段参数用（SegmentGateOptions 直写）
++    public SegmentGate Gate => _gate;
++
++    /// 外部边界信号（②SMTC / ③会话）：任意线程可调，Tick 节拍消费（冲击吸收在 gate 内）
++    public void NotifySegmentBoundary(SegmentBoundarySource source) => _gate.NotifyBoundary(source);
++
+     public bool Enabled
+     {
+         get => Volatile.Read(ref _enabled);
+@@ -71,11 +82,23 @@ public sealed class Pipeline
+     {
+         if (!Volatile.Read(ref _enabled)) return;
+         _elapsed += _tickPeriod;
++
++        // 分段模式：段状态机先行。Active（段头活跃期）→ 实时归位；其余状态冻结。
++        // gate 禁用（实时模式）时 State 恒 Listening 且 Enabled=false → frozenHold=false，
++        // 控制器行为与旧实时模式逐条一致。
++        _gate.Tick(_meter.MomentaryLUFS);
++        if (_gate.ConsumeSegmentStart())
++        {
++            _meter.ResetIntegrated();   // 新段：清掉上一段内容的集成基准，避免陈旧基准误配增益
++        }
++        bool frozenHold = _gate.Enabled && _gate.State != SegmentState.Active;
++        Volatile.Write(ref _snapSegmentState, (int)_gate.State);
++
+         // 传入实际生效增益（GainSmoother 当前值）作为闭环基准，而非控制器内部指令：
+         // 指令与实际经速率限幅解耦，以指令为基准会 windup 到 ±15 轨（实机律动→忽大忽小根因）
+         var (target, rate) = _controller.Update(
+             _meter.MomentaryLUFS, _meter.ShortTermLUFS, _meter.IntegratedLUFS,
+-            _smoother.CurrentGainDb, _elapsed);
++            _smoother.CurrentGainDb, _elapsed, frozenHold);
+         if (_controller.ConsumeSilenceReset())
+         {
+             _meter.ResetIntegrated();
+@@ -104,7 +127,8 @@ public sealed class Pipeline
+         Enabled = Volatile.Read(ref _enabled),
+         AtPositiveClamp = Volatile.Read(ref _snapClamp),
+         IsSilent = Volatile.Read(ref _snapSilent),
+-        Muted = Volatile.Read(ref _muted)
++        Muted = Volatile.Read(ref _muted),
++        SegmentState = (SegmentState)Volatile.Read(ref _snapSegmentState)
+     };
+ 
+     public void ResetAfterBypass()
+@@ -112,5 +136,6 @@ public sealed class Pipeline
+         _smoother.Reset();
+         _controller.Reset();
+         _meter.ResetIntegrated();
++        _gate.Reset();
+     }
+ }
+diff --git a/src/Agc/Dsp/SegmentGate.cs b/src/Agc/Dsp/SegmentGate.cs
+new file mode 100644
+index 0000000..baf9a6c
+--- /dev/null
++++ b/src/Agc/Dsp/SegmentGate.cs
+@@ -0,0 +1,160 @@
++namespace Agc.Dsp;
++
++/// 边界信号来源（供按来源过滤开关使用）
++public enum SegmentBoundarySource { Smtc, AudioSession }
++
++public enum SegmentState { Listening, Armed, Active, Frozen }
++
++public sealed class SegmentGateOptions
++{
++    // 设置范围（SilenceGapSec 3–60s、SilenceGateLufs -80–-40）由设置窗（NumericUpDown 限界 +
++    // 显示值 Math.Clamp）与 ConfigStore.Clamp（载入/保存）双层强制，UI 值不会以 0 灌入；
++    // SegmentGate 构造函数只校验 options 非 null、tickPeriodSec > 0，不做范围钳制/校验——
++    // 单测用 1s 间隙等范围外值做快速验证，范围语义属于设置层，勿在本类收窄而破坏测试口径。
++    public bool Enabled = true;
++    /// 静音持续 ≥ N 秒视为段边界（设置范围 3–60s）
++    public double SilenceGapSec = 10.0;
++    /// 静音电平门限（LUFS，设置范围 -80–-40）
++    public double SilenceGateLufs = -60.0;
++    /// 起始确认回差：超过门限 +5 dB 才算“恢复有声”（防门限附近抖动）
++    public double OnsetMarginDb = 5.0;
++    /// 段头活跃期时长（s）：内允许实时归位，到点冻结。
++    /// 设计 §5 口径：T=5s 为常量、不进设置；此字段仅供测试/调参，勿暴露到设置 UI。
++    public double HeadWindowSec = 5.0;
++    /// ②SMTC 媒体切换信号开关
++    public bool UseSmtc = true;
++    /// ③会话起播信号开关
++    public bool UseSessionEvents = true;
++}
++
++/// 分段状态机（①静音间隙内置；②③外部信号经 NotifyBoundary 汇入，见后续任务）。
++/// 纯逻辑、无音频依赖：每 100ms 由 Pipeline.Tick 喂一次瞬时响度（NaN 视为无声）。
++/// 状态语义：
++///   Listening 起步（无段）→ 有声即首段 Active；
++///   Armed 已确认 ≥N 秒静音、等待恢复（起始需越过门限+回差并持续 400ms 确认）；
++///   Active 段头活跃期（只累计有声时间，起播缓冲静音不耗窗口）；
++///   Frozen 增益冻结，直到静音 ≥N（→Armed）或外部边界事件。
++public sealed class SegmentGate
++{
++    /// 起始确认持续（s）：设计 §3.1「+5 dB 回差持续 400ms，防抖」是固定行为参数（同 GainController.TransitionSec
++    /// 先例），不进选项/设置——Armed 中瞬态（通知音/系统音效）单拍越线不得判新段。
++    private const double OnsetConfirmSec = 0.4;
++    /// 计时比较容差（s）：_silenceSec/_headSec 逐 tick 累加 _tickPeriod 有浮点误差（10 次 0.1 得
++    /// 0.9999999999999999），无容差则「≥ N 秒」在恰等边界永不触发、实际退化为「≥ N+1 tick」
++    /// （GainController.AtPositiveClamp 同因加 1e-6）；容差远小于 1 tick，不改变物理语义。
++    private const double TimeEpsilonSec = 1e-6;
++
++    private readonly SegmentGateOptions _o;
++    private readonly double _tickPeriod;
++    private double _silenceSec;
++    private double _headSec;
++    private double _onsetSec;
++    private bool _startPending;
++    private int _boundaryPending;
++
++    public SegmentGate(SegmentGateOptions options, double tickPeriodSec = 0.1)
++    {
++        // 坏参数在构造即拦，不留到首次 Tick 才炸或静默退化：options 空引用迟早 NRE；
++        // tickPeriodSec ≤ 0 让静音/段头计时累加失效（0 = 永不超时、负 = 反向走表）
++        if (options == null) throw new ArgumentOutOfRangeException(nameof(options), "options 不能为空");
++        if (tickPeriodSec <= 0) throw new ArgumentOutOfRangeException(nameof(tickPeriodSec), "tickPeriodSec 必须 > 0");
++        _o = options;
++        _tickPeriod = tickPeriodSec;
++    }
++
++    /// 运行期热改参数（设置窗保存时直写），Tick 每次现读。
++    /// 线程契约：写方 = UI/控制线程（设置窗保存）；读方 = 控制线程 Tick（②③ NotifyBoundary 接线后
++    /// 任意线程调用方亦现读同批字段）。x64 上各字段对齐的单读/单写不撕裂，但一次 Tick 内跨字段可能
++    /// 混读新旧参数组——有意接受的良性竞态，后果有界（≤1 tick 的参数陈旧，至多多/少判一次边界），
++    /// 故不加锁、不做不可变快照；有意区别于 Pipeline.cs 的 Volatile 公约，勿据此过度加锁。
++    /// State / ConsumeSegmentStart 同口径：State 由控制线程写、UI 线程读为良性陈旧读（状态栏显示迟 ≤1
++    /// 刷新周期无害）；_startPending 单写单读、机器字原子（同 x64 单读单写不撕裂），无需额外同步。
++    public SegmentGateOptions Options => _o;
++    public bool Enabled => _o.Enabled;
++    public SegmentState State { get; private set; } = SegmentState.Listening;
++
++    /// 进入 Active 的一次性标记（供 Pipeline 重置集成窗）；消费即清，段头结束仍未消费则失效。
++    public bool ConsumeSegmentStart()
++    {
++        bool v = _startPending;
++        _startPending = false;
++        return v;
++    }
++
++    public void Reset()
++    {
++        State = SegmentState.Listening;
++        _silenceSec = 0;
++        _headSec = 0;
++        _onsetSec = 0;
++        _startPending = false;
++        Interlocked.Exchange(ref _boundaryPending, 0);
++    }
++
++    /// 控制线程每 100ms 调用。momentaryLufs：增益后瞬时响度（NaN/低于门限 = 无声）。
++    public void Tick(double momentaryLufs)
++    {
++        if (!_o.Enabled) { Reset(); return; }
++
++        // NaN/非有限值视为无声——有意与 GainController 相反（那里 NaN < -70 为 false → 视为非静音）：
++        // 门判的是「有没有声」，而 LoudnessMeter 预热期/空窗返回 NaN（无测量），宁可当无声计入静音；
++        // 后人勿「统一两边 NaN 处理」而静默翻转段判定行为。
++        bool silent = !double.IsFinite(momentaryLufs) || momentaryLufs < _o.SilenceGateLufs;
++
++        // ②③ 边界事件：任意状态直接开新段（重开段头活跃期，不需要先静音）
++        if (Interlocked.Exchange(ref _boundaryPending, 0) == 1) { EnterActive(); return; }
++
++        if (silent) _silenceSec += _tickPeriod; else _silenceSec = 0;
++
++        // 计时比较一律带 TimeEpsilonSec 容差（缘由见常量注释）：恰等边界不欠 1 tick
++        switch (State)
++        {
++            case SegmentState.Listening:
++                // 尚无段（启动/旁路恢复后）：任何有声即视为第一段开始
++                if (!silent) EnterActive();
++                else if (_silenceSec + TimeEpsilonSec >= _o.SilenceGapSec) State = SegmentState.Armed;
++                break;
++            case SegmentState.Armed:
++                // 已确认 ≥N 秒静音：需超过门限 + 回差才认定“恢复有声”，且该起始条件须持续
++                // OnsetConfirmSec（设计 §3.1 防抖）——单拍瞬态越线（通知音/系统音效）不判新段，
++                // 条件中断即清零重新确认，不得跨瞬态拼接
++                if (double.IsFinite(momentaryLufs) &&
++                    momentaryLufs >= _o.SilenceGateLufs + _o.OnsetMarginDb)
++                {
++                    _onsetSec += _tickPeriod;
++                    if (_onsetSec + TimeEpsilonSec >= OnsetConfirmSec) EnterActive();
++                }
++                else _onsetSec = 0;
++                break;
++            case SegmentState.Active:
++                if (!silent) _headSec += _tickPeriod;
++                // 离开 Active（冻结，或静音直接再等新段）时未消费的段开始标记一并失效：
++                // 否则陈旧标记会被误读成“又开始了一个新段”（短间歇/再静音后不应重调）
++                if (_silenceSec + TimeEpsilonSec >= _o.SilenceGapSec) { State = SegmentState.Armed; _startPending = false; }
++                else if (_headSec + TimeEpsilonSec >= _o.HeadWindowSec) { State = SegmentState.Frozen; _startPending = false; }
++                break;
++            case SegmentState.Frozen:
++                if (_silenceSec + TimeEpsilonSec >= _o.SilenceGapSec) State = SegmentState.Armed;
++                break;
++        }
++    }
++
++    /// 外部信号源（②SMTC / ③会话）报“新音频开始”；任意线程可调。
++    /// 冲击吸收：窗口内的多次触发合并为一次（pending 标志，Tick 节拍消费）。
++    public void NotifyBoundary(SegmentBoundarySource source)
++    {
++        if (!_o.Enabled) return;
++        if (source == SegmentBoundarySource.Smtc && !_o.UseSmtc) return;
++        if (source == SegmentBoundarySource.AudioSession && !_o.UseSessionEvents) return;
++        Interlocked.Exchange(ref _boundaryPending, 1);
++    }
++
++    private void EnterActive()
++    {
++        State = SegmentState.Active;
++        _headSec = 0;
++        _silenceSec = 0;
++        _onsetSec = 0;
++        _startPending = true;
++    }
++}
+diff --git a/src/Agc/Program.cs b/src/Agc/Program.cs
+index c1d6bbb..4d22aba 100644
+--- a/src/Agc/Program.cs
++++ b/src/Agc/Program.cs
+@@ -33,7 +33,15 @@ internal static class Program
+         var controller = new GainController(new GainControllerOptions { TargetLufs = config.TargetLufs });
+         var smoother = new GainSmoother();
+         var limiter = new PeakLimiter();
+-        var pipeline = new Pipeline(meter, controller, smoother, limiter);
++        var gate = new SegmentGate(new SegmentGateOptions
++        {
++            Enabled = config.SegmentModeEnabled,
++            SilenceGapSec = config.SegmentSilenceGapSec,
++            SilenceGateLufs = config.SegmentSilenceGateLufs,
++            UseSmtc = config.SegmentUseSmtc,
++            UseSessionEvents = config.SegmentUseSessionEvents,
++        });
++        var pipeline = new Pipeline(meter, controller, smoother, limiter, gate);
+ 
+         var logger = config.LoggingEnabled ? log : (IAgcLogger)new NullLogger();
+         // 目标响度跟随系统音量（任务栏/音量键）：启动时推当前音量 → 目标响度与静音
+@@ -42,7 +50,15 @@ internal static class Program
+ 
+         var engine = new AudioEngine(devices, pipeline, logger);
+ 
+-        var tray = new TrayApp(config, ConfigStore.DefaultPath, devices, pipeline, engine, volumeBinding, logger);
++        // ②③ 边界信号源：任意线程回调 → gate pending（Tick 节拍消费）
++        var smtcSource = new SmtcSegmentSource(logger);
++        smtcSource.BoundaryDetected += () => pipeline.NotifySegmentBoundary(SegmentBoundarySource.Smtc);
++        var sessionSource = new SessionSegmentSource(devices, logger);
++        sessionSource.BoundaryDetected += () => pipeline.NotifySegmentBoundary(SegmentBoundarySource.AudioSession);
++        Application.ApplicationExit += (_, _) => { sessionSource.Dispose(); smtcSource.Dispose(); };
++
++        var tray = new TrayApp(config, ConfigStore.DefaultPath, devices, pipeline, engine,
++            volumeBinding, logger, smtcSource, sessionSource);
+ 
+         if (!config.FirstRunCompleted)
+         {
+diff --git a/tests/Agc.Tests/Agc.Tests.csproj b/tests/Agc.Tests/Agc.Tests.csproj
+index 981c4e1..aa944b7 100644
+--- a/tests/Agc.Tests/Agc.Tests.csproj
++++ b/tests/Agc.Tests/Agc.Tests.csproj
+@@ -1,6 +1,6 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup>
+-    <TargetFramework>net8.0-windows</TargetFramework>
++    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+     <Nullable>enable</Nullable>
+     <ImplicitUsings>enable</ImplicitUsings>
+     <IsPackable>false</IsPackable>
+diff --git a/tests/Agc.Tests/BoundaryDebouncerTests.cs b/tests/Agc.Tests/BoundaryDebouncerTests.cs
+new file mode 100644
+index 0000000..adca06f
+--- /dev/null
++++ b/tests/Agc.Tests/BoundaryDebouncerTests.cs
+@@ -0,0 +1,73 @@
++using Agc.Audio;
++using Xunit;
++
++namespace Agc.Tests;
++
++public class BoundaryDebouncerTests
++{
++    [Fact]
++    public async Task BurstOfTriggers_FiresOnce()
++    {
++        int fired = 0;
++        // 窗口/间距 ≈ 200/15 ≈ 13×（时序测试口径 ≥10×）：任一间距被调度拉长到 >窗口才可能
++        // 把突发切成两段；fire 等待用条件轮询 + 慷慨上限，防池线程饥饿把回调压过固定等待界
++        // 造成偶发红（真实时序测试的固有余量，勿改回固定 Task.Delay 后即断言）。
++        using var d = new BoundaryDebouncer(TimeSpan.FromMilliseconds(200), () => Interlocked.Increment(ref fired));
++        for (int i = 0; i < 5; i++)
++        {
++            d.Trigger();
++            await Task.Delay(15);
++        }
++        long deadline = Environment.TickCount64 + 5000;
++        while (fired == 0 && Environment.TickCount64 < deadline)
++            await Task.Delay(10);
++        Assert.Equal(1, fired);
++        // 稳定观察：远超窗口后仍只有一次 fire（验证 5 次触发合并为一次，而非逐个发出）
++        await Task.Delay(500);
++        Assert.Equal(1, fired);
++    }
++
++    [Fact]
++    public void Constructor_RejectsNegativeWindow()
++    {
++        // 负窗口构造即拒绝（错误在现场报出），含 -1ms（Timer 语义为 Infinite，永不触发）
++        Assert.Throws<ArgumentOutOfRangeException>(
++            () => new BoundaryDebouncer(TimeSpan.FromMilliseconds(-2), () => { }));
++        Assert.Throws<ArgumentOutOfRangeException>(
++            () => new BoundaryDebouncer(Timeout.InfiniteTimeSpan, () => { }));
++    }
++
++    [Fact]
++    public async Task SeparateBursts_FireTwice()
++    {
++        int fired = 0;
++        using var d = new BoundaryDebouncer(TimeSpan.FromMilliseconds(50), () => Interlocked.Increment(ref fired));
++        d.Trigger();
++        await Task.Delay(300);
++        d.Trigger();
++        await Task.Delay(300);
++        Assert.Equal(2, fired);
++    }
++
++    [Fact]
++    public void SmtcHeuristics_TitleChangeNeedsKnownPrevious()
++    {
++        Assert.False(SmtcHeuristics.IsTitleChange("", "A"));     // 首个标题只做基线
++        Assert.False(SmtcHeuristics.IsTitleChange("A", "A"));
++        Assert.True(SmtcHeuristics.IsTitleChange("A", "B"));
++    }
++
++    [Fact]
++    public void SmtcHeuristics_PositionJumpBack_RequiresMeaningfulLastPosition()
++    {
++        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.Zero, TimeSpan.Zero));
++        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(3), TimeSpan.Zero));
++        Assert.True(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(5)));
++
++        // 边界/反例钉死（口径：基线 ≥5s、回跳严格 >5s，恰好 5s 不算）
++        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(5), TimeSpan.Zero));                    // 恰好 5.000s 基线 + 恰好回跳 5.000s：不算
++        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5)));         // 恰好回跳 5.000s：不算
++        Assert.True(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(4999)));  // 回跳 5.001s（刚过门槛）：算
++        Assert.False(SmtcHeuristics.IsPositionJumpBack(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(70)));        // 反例：位置前进（前跳）不算
++    }
++}
+diff --git a/tests/Agc.Tests/ConfigStoreTests.cs b/tests/Agc.Tests/ConfigStoreTests.cs
+index 3345a00..49c428b 100644
+--- a/tests/Agc.Tests/ConfigStoreTests.cs
++++ b/tests/Agc.Tests/ConfigStoreTests.cs
+@@ -60,4 +60,47 @@ public class ConfigStoreTests : IDisposable
+         var text = File.ReadAllText(Path1);
+         Assert.Contains("TargetLufs", text);
+     }
++
++    [Fact]
++    public void SegmentFields_DefaultAndRoundTrip()
++    {
++        var cfg = new AgcConfig
++        {
++            SegmentModeEnabled = false,
++            SegmentSilenceGapSec = 20,
++            SegmentSilenceGateLufs = -50,
++            SegmentUseSmtc = false,
++            SegmentUseSessionEvents = false,
++        };
++        ConfigStore.Save(Path1, cfg);
++        var loaded = ConfigStore.Load(Path1);
++        Assert.False(loaded.SegmentModeEnabled);
++        Assert.Equal(20.0, loaded.SegmentSilenceGapSec, 3);
++        Assert.Equal(-50.0, loaded.SegmentSilenceGateLufs, 3);
++        Assert.False(loaded.SegmentUseSmtc);
++        Assert.False(loaded.SegmentUseSessionEvents);
++    }
++
++    [Fact]
++    public void OldConfig_WithoutSegmentFields_Defaults()
++    {
++        Directory.CreateDirectory(_dir);
++        File.WriteAllText(Path1, "{\"TargetLufs\": -16, \"Autostart\": false }");
++        var cfg = ConfigStore.Load(Path1);
++        Assert.True(cfg.SegmentModeEnabled);
++        Assert.Equal(10.0, cfg.SegmentSilenceGapSec, 3);
++        Assert.Equal(-60.0, cfg.SegmentSilenceGateLufs, 3);
++        Assert.True(cfg.SegmentUseSmtc);
++        Assert.True(cfg.SegmentUseSessionEvents);
++    }
++
++    [Fact]
++    public void SegmentFields_ClampedOnLoad()
++    {
++        Directory.CreateDirectory(_dir);
++        File.WriteAllText(Path1, "{\"SegmentSilenceGapSec\": 100, \"SegmentSilenceGateLufs\": -10 }");
++        var cfg = ConfigStore.Load(Path1);
++        Assert.Equal(60.0, cfg.SegmentSilenceGapSec, 3);
++        Assert.Equal(-40.0, cfg.SegmentSilenceGateLufs, 3);
++    }
+ }
+diff --git a/tests/Agc.Tests/GainControllerTests.cs b/tests/Agc.Tests/GainControllerTests.cs
+index e8b33e0..dc9def8 100644
+--- a/tests/Agc.Tests/GainControllerTests.cs
++++ b/tests/Agc.Tests/GainControllerTests.cs
+@@ -207,4 +207,31 @@ public class GainControllerTests
+             c.Update(-32, -32, -32, 0.0, 60 + (t + 1) * 0.1);
+         Assert.True(c.AtPositiveClamp);
+     }
++
++    [Fact]
++    public void FrozenHold_LocksTargetAtActualGain()
++    {
++        var c = New();
++        // 内容很响（实时模式会压低 6 dB），但冻结：目标锁死在实际增益、速率为 0
++        var (target, rate) = c.Update(-10, -10, -10, 2.0, 100.0, frozenHold: true);
++        Assert.Equal(2.0, target, 3);
++        Assert.Equal(0.0, rate, 3);
++    }
++
++    [Fact]
++    public void FrozenHold_LiftsDuringUserTargetChange_ThenRefreezes()
++    {
++        var c = New();
++        var (t1, r1) = c.Update(-16, -16, -16, 5.0, 100.0, frozenHold: true);
++        Assert.Equal(5.0, t1, 3);
++        Assert.Equal(0.0, r1, 3);
++
++        c.SetTargetLufs(-20);                          // 用户拖系统音量
++        var (_, r2) = c.Update(-16, -16, -16, 5.0, 100.1, frozenHold: true);
++        Assert.Equal(8.0, r2, 3);                      // 解冻：快速跟随（TransitionRateDbPerSec）
++
++        var (t3, r3) = c.Update(-16, -16, -16, 5.0, 106.0, frozenHold: true);
++        Assert.Equal(5.0, t3, 3);                      // 5s 跟随窗口后重新冻结
++        Assert.Equal(0.0, r3, 3);
++    }
+ }
+diff --git a/tests/Agc.Tests/PipelinePumpTests.cs b/tests/Agc.Tests/PipelinePumpTests.cs
+index c198d5b..a8ebc51 100644
+--- a/tests/Agc.Tests/PipelinePumpTests.cs
++++ b/tests/Agc.Tests/PipelinePumpTests.cs
+@@ -50,7 +50,8 @@ public class PipelinePumpTests
+         var controller = new GainController(new GainControllerOptions { TargetLufs = TargetLufs }, 0.1);
+         var smoother = new GainSmoother(Rate);
+         var limiter = new PeakLimiter(Rate);
+-        var pipeline = new Pipeline(meter, controller, smoother, limiter);
++        var pipeline = new Pipeline(meter, controller, smoother, limiter,
++            new SegmentGate(new SegmentGateOptions { Enabled = false }));
+ 
+         int frames = Rate / 10;
+         int total = (int)(TotalSec * 10);
+diff --git a/tests/Agc.Tests/PipelineTests.cs b/tests/Agc.Tests/PipelineTests.cs
+index 775d59c..7317c6d 100644
+--- a/tests/Agc.Tests/PipelineTests.cs
++++ b/tests/Agc.Tests/PipelineTests.cs
+@@ -7,13 +7,14 @@ public class PipelineTests
+ {
+     private const int Fs = 48000;
+ 
+-    private static Pipeline New()
++    private static Pipeline New(SegmentGate? gate = null)
+     {
+         var meter = new LoudnessMeter(new KWeighting());
+         var controller = new GainController(new GainControllerOptions());
+         var smoother = new GainSmoother(Fs);
+         var limiter = new PeakLimiter(Fs);
+-        return new Pipeline(meter, controller, smoother, limiter);
++        gate ??= new SegmentGate(new SegmentGateOptions { Enabled = false });
++        return new Pipeline(meter, controller, smoother, limiter, gate);
+     }
+ 
+     [Fact]
+@@ -105,4 +106,42 @@ public class PipelineTests
+         pipe.SetMute(false);
+         Assert.False(pipe.Snapshot().Muted);
+     }
++
++    private static void PumpSound(Pipeline pipe, double seconds)
++    {
++        int frames = Fs / 10;                          // 100ms 块
++        var rng = new Random(4242);
++        int n = (int)(seconds * 10);
++        for (int i = 0; i < n; i++)
++        {
++            var l = new float[frames];
++            var r = new float[frames];
++            for (int s = 0; s < frames; s++)
++            {
++                l[s] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
++                r[s] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
++            }
++            pipe.Process(new[] { l, r }, frames);
++            pipe.Tick();
++        }
++    }
++
++    [Fact]
++    public void SegmentMode_BoundaryReopensSegment()
++    {
++        var pipe = New(new SegmentGate(new SegmentGateOptions { SilenceGapSec = 1.0 }));
++        PumpSound(pipe, 6.0);                          // 活跃期 5s → 冻结
++        Assert.Equal(SegmentState.Frozen, pipe.Snapshot().SegmentState);
++        pipe.NotifySegmentBoundary(SegmentBoundarySource.Smtc);
++        pipe.Tick();
++        Assert.Equal(SegmentState.Active, pipe.Snapshot().SegmentState);
++    }
++
++    [Fact]
++    public void RealtimeMode_GateDisabled_KeepsListening()
++    {
++        var pipe = New();                              // gate 禁用 = 实时模式
++        PumpSound(pipe, 8.0);
++        Assert.Equal(SegmentState.Listening, pipe.Snapshot().SegmentState);
++    }
+ }
+diff --git a/tests/Agc.Tests/SegmentGateTests.cs b/tests/Agc.Tests/SegmentGateTests.cs
+new file mode 100644
+index 0000000..69637ee
+--- /dev/null
++++ b/tests/Agc.Tests/SegmentGateTests.cs
+@@ -0,0 +1,300 @@
++using Agc.Dsp;
++using Xunit;
++
++namespace Agc.Tests;
++
++public class SegmentGateTests
++{
++    private const double TickSec = 0.1;
++    private const double Loud = -20.0;                 // 远高于门限 -60 且越过起始线 -55
++    private const double Quiet = double.NegativeInfinity;
++
++    private static SegmentGate NewGate(double gapSec = 1.0)
++        => new(new SegmentGateOptions { SilenceGapSec = gapSec }, TickSec);
++
++    private static void Run(SegmentGate g, double lufs, double seconds)
++    {
++        int n = (int)Math.Round(seconds / TickSec);  // Round 而非截断：非整倍数秒不留偏差
++        for (int i = 0; i < n; i++) g.Tick(lufs);
++    }
++
++    [Fact]
++    public void StartupSound_EntersActiveThenFreezesAfterHeadWindow()
++    {
++        var g = NewGate();
++        Assert.Equal(SegmentState.Listening, g.State);
++        Run(g, Loud, 0.3);
++        Assert.Equal(SegmentState.Active, g.State);
++        Assert.True(g.ConsumeSegmentStart(), "段开始应产生一次性消费标记");
++        Assert.False(g.ConsumeSegmentStart(), "消费一次即清");
++        Run(g, Loud, 5.0);                             // 段头活跃期 5s
++        Assert.Equal(SegmentState.Frozen, g.State);
++    }
++
++    [Fact]
++    public void LongSilenceThenOnset_StartsNewSegment()
++    {
++        var g = NewGate(gapSec: 1.0);
++        Run(g, Loud, 6.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        Run(g, Quiet, 1.5);                            // 静音 ≥ 1s
++        Assert.Equal(SegmentState.Armed, g.State);
++        Assert.False(g.ConsumeSegmentStart());
++        Run(g, Loud, 0.5);                             // 恢复有声并持续过 400ms 确认窗 → 新段
++        Assert.Equal(SegmentState.Active, g.State);
++        Assert.True(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    public void ShortGap_DoesNotStartNewSegment()
++    {
++        var g = NewGate(gapSec: 1.0);
++        Run(g, Loud, 6.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        Run(g, Quiet, 0.5);                            // 短于 N 的间歇（对白换气）
++        Run(g, Loud, 0.2);
++        Assert.Equal(SegmentState.Frozen, g.State);    // 仍冻结，不重调
++        Assert.False(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    public void Armed_RequiresOnsetMarginToStart()
++    {
++        var g = NewGate(gapSec: 1.0);
++        Run(g, Loud, 6.0);
++        Run(g, Quiet, 1.5);
++        Assert.Equal(SegmentState.Armed, g.State);
++        Run(g, -58.0, 1.0);                            // 回差带内（-60 ~ -55）：不算恢复
++        Assert.Equal(SegmentState.Armed, g.State);
++        Run(g, -50.0, 0.5);                            // 越过 -55 起始线并持续过 400ms 确认窗
++        Assert.Equal(SegmentState.Active, g.State);
++    }
++
++    [Theory]
++    [InlineData(1.0)]
++    [InlineData(3.0)]                                  // 设置范围下界（设计 §7.1 N 值边界）
++    [InlineData(60.0)]                                 // 设置范围上界（设计 §7.1 N 值边界）
++    public void SilenceExactlyGapSec_Arms(double gapSec)
++    {
++        // 恰等边界：静音累计恰好 N 秒即应转移（浮点累加不得欠 1 tick）
++        var g = NewGate(gapSec: gapSec);
++        Run(g, Quiet, gapSec);
++        Assert.Equal(SegmentState.Armed, g.State);     // Listening → Armed 恰等边界
++        g.Reset();
++        Run(g, Loud, 6.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        Run(g, Quiet, gapSec);
++        Assert.Equal(SegmentState.Armed, g.State);     // Frozen → Armed 恰等边界同样成立
++    }
++
++    [Fact]
++    public void HeadExactlyWindowSec_Freezes()
++    {
++        // 恰等边界：段头有声累计恰好 T=5s 即冻结（StartupSound 前序 0.3s 偷跑了 0.2s head，
++        // 恰等语义由本例钉住）
++        var g = NewGate();
++        g.Tick(Loud);                                  // 进 Active，head 从此刻起算
++        Run(g, Loud, 5.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++    }
++
++    [Fact]
++    public void NanTick_CountsAsSilence()
++    {
++        // NaN = 无声（有意与 GainController 的 NaN 语义相反，理由见 SegmentGate.Tick 注释）：
++        // 计量预热期 LoudnessMeter 输出 NaN，门应照常累计静音
++        var g = NewGate(gapSec: 1.0);
++        Run(g, Loud, 6.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        Run(g, double.NaN, 1.5);
++        Assert.Equal(SegmentState.Armed, g.State);
++    }
++
++    [Fact]
++    public void DisabledGate_StaysListeningAndIgnoresEverything()
++    {
++        var g = NewGate();
++        g.Options.Enabled = false;
++        Run(g, Loud, 6.0);                             // 旁路（A/B 实时模式入口）：不做段判定
++        Assert.Equal(SegmentState.Listening, g.State);
++        Run(g, Quiet, 2.0);                            // 静音越过 gapSec 也不进 Armed
++        Assert.Equal(SegmentState.Listening, g.State);
++        Assert.False(g.ConsumeSegmentStart(), "旁路不产生段开始标记");
++    }
++
++    [Fact]
++    public void ActiveToArmed_ClearsUnconsumedSegmentStart()
++    {
++        // 回归锚：Active→Armed 直连（未经 Frozen、也未提前消费）同样清 _startPending，
++        // 否则陈旧标记会被误读成“又开始了一个新段”
++        var g = NewGate(gapSec: 1.0);
++        Run(g, Loud, 0.3);                             // Listening → Active，标记留下未消费
++        Run(g, Quiet, 1.5);                            // 静音 ≥ gapSec → Active→Armed 直连
++        Assert.Equal(SegmentState.Armed, g.State);
++        Assert.False(g.ConsumeSegmentStart(), "Active→Armed 离开时未消费标记应失效");
++    }
++
++    [Fact]
++    public void Armed_TransientOnset_StaysArmed()
++    {
++        // 起始确认防抖（设计 §3.1「回差持续 400ms」）：瞬态越线（通知音/系统音效）不判新段，
++        // 且确认计数不得跨瞬态拼接出 400ms
++        var g = NewGate(gapSec: 1.0);
++        Run(g, Loud, 6.0);
++        Run(g, Quiet, 1.5);
++        Assert.Equal(SegmentState.Armed, g.State);
++        Run(g, Loud, 0.2);                             // 1~2 拍瞬态越线
++        Assert.Equal(SegmentState.Armed, g.State);
++        g.Tick(Quiet);                                 // 瞬态结束 → 确认清零
++        Run(g, Loud, 0.3);                             // 再 3 拍：不得与前 2 拍拼成 0.5s
++        Assert.Equal(SegmentState.Armed, g.State);
++        Assert.False(g.ConsumeSegmentStart(), "瞬态不产生段开始标记");
++    }
++
++    [Fact]
++    public void Armed_SustainedOnset_ConfirmsAfter400ms()
++    {
++        var g = NewGate(gapSec: 1.0);
++        Run(g, Loud, 6.0);
++        Run(g, Quiet, 1.5);
++        Assert.Equal(SegmentState.Armed, g.State);
++        Run(g, Loud, 0.3);                             // 确认窗未满（< 400ms）不触发
++        Assert.Equal(SegmentState.Armed, g.State);
++        Run(g, Loud, 0.2);                             // 持续越线累计 0.5s（≥ 400ms）→ 新段
++        Assert.Equal(SegmentState.Active, g.State);
++        Assert.True(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    public void BoundaryEvent_FromFrozen_OpensNewSegment()
++    {
++        var g = NewGate();
++        Run(g, Loud, 6.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        g.NotifyBoundary(SegmentBoundarySource.Smtc);
++        g.Tick(Loud);
++        Assert.Equal(SegmentState.Active, g.State);
++        Assert.True(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    public void BoundaryEvent_Burst_CollapsesToOneSegmentStart()
++    {
++        var g = NewGate();
++        g.NotifyBoundary(SegmentBoundarySource.Smtc);
++        g.NotifyBoundary(SegmentBoundarySource.Smtc);
++        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
++        g.Tick(Loud);
++        Assert.True(g.ConsumeSegmentStart());
++        Run(g, Loud, 0.5);
++        Assert.False(g.ConsumeSegmentStart(), "多次触发应合并为一次段开始");
++    }
++
++    [Fact]
++    public void BoundaryEvent_DuringActive_RestartsHeadWindow()
++    {
++        var g = NewGate();
++        Run(g, Loud, 3.0);                             // 活跃期内（head 2.9s < 5s）
++        Assert.Equal(SegmentState.Active, g.State);
++        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
++        g.Tick(Loud);                                  // 重开活跃期
++        Assert.True(g.ConsumeSegmentStart());
++        Run(g, Loud, 5.0);                             // 从头再数 5s 才冻结
++        Assert.Equal(SegmentState.Frozen, g.State);
++    }
++
++    [Fact]
++    public void DisabledSource_IsIgnored()
++    {
++        var g = NewGate();
++        g.Options.UseSmtc = false;
++        g.Options.UseSessionEvents = false;
++        Run(g, Loud, 6.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        g.NotifyBoundary(SegmentBoundarySource.Smtc);
++        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
++        Run(g, Loud, 0.5);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        Assert.False(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    // 方法名与既有 DisabledGate_StaysListeningAndIgnoresEverything（旁路语义锚）重名会撞 CS0111，
++    // 仅给本例改名以作区分（计划该测试在 Task 1 审查落地同名测试之前编写）；用例体逐字保留。
++    public void DisabledGate_StaysListeningAndIgnoresBoundaryEvents()
++    {
++        var g = NewGate();
++        g.Options.Enabled = false;
++        g.NotifyBoundary(SegmentBoundarySource.Smtc);
++        Run(g, Loud, 3.0);
++        Assert.Equal(SegmentState.Listening, g.State);
++        Assert.False(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    public void BoundaryEvent_FromArmed_SkipsOnsetConfirm()
++    {
++        // 设计 §3.1「任意状态均不经 Armed 直接触发 Active」：边界事件豁免 400ms 起始确认，
++        // 单拍即开段（喂静音是更严口径：不需“恢复有声”条件）
++        var g = NewGate(gapSec: 1.0);
++        Run(g, Loud, 6.0);
++        Run(g, Quiet, 1.5);
++        Assert.Equal(SegmentState.Armed, g.State);
++        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
++        g.Tick(Quiet);
++        Assert.Equal(SegmentState.Active, g.State);
++        Assert.True(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    public void DisabledSmtcSource_FiltersOnlySmtc()
++    {
++        // 按来源过滤的区分性锚：UseSmtc 只关②、不得串门到③
++        var g = NewGate();
++        g.Options.UseSmtc = false;
++        Run(g, Loud, 6.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        g.NotifyBoundary(SegmentBoundarySource.Smtc);
++        g.Tick(Loud);
++        Assert.Equal(SegmentState.Frozen, g.State);    // ②被关：忽略
++        Assert.False(g.ConsumeSegmentStart());
++        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
++        g.Tick(Loud);
++        Assert.Equal(SegmentState.Active, g.State);    // ③仍开：照常开新段
++        Assert.True(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    public void DisabledSessionEventsSource_FiltersOnlyAudioSession()
++    {
++        // 对称锚：UseSessionEvents 只关③、不得串门到②
++        var g = NewGate();
++        g.Options.UseSessionEvents = false;
++        Run(g, Loud, 6.0);
++        Assert.Equal(SegmentState.Frozen, g.State);
++        g.NotifyBoundary(SegmentBoundarySource.AudioSession);
++        g.Tick(Loud);
++        Assert.Equal(SegmentState.Frozen, g.State);    // ③被关：忽略
++        Assert.False(g.ConsumeSegmentStart());
++        g.NotifyBoundary(SegmentBoundarySource.Smtc);
++        g.Tick(Loud);
++        Assert.Equal(SegmentState.Active, g.State);    // ②仍开：照常开新段
++        Assert.True(g.ConsumeSegmentStart());
++    }
++
++    [Fact]
++    public void Ctor_NullOptions_Throws()
++    {
++        // 构造校验（Task 1 审查 Minor）：options 非 null——空引用只能在首次 Tick 才炸，须在构造即拦
++        Assert.Throws<ArgumentOutOfRangeException>(() => new SegmentGate(null!, TickSec));
++    }
++
++    [Theory]
++    [InlineData(0.0)]
++    [InlineData(-0.1)]
++    public void Ctor_NonPositiveTickPeriod_Throws(double tickSec)
++    {
++        // 构造校验（Task 1 审查 Minor）：tickPeriodSec > 0——0/负节拍让静音/段头计时累加失效
++        Assert.Throws<ArgumentOutOfRangeException>(() => new SegmentGate(new SegmentGateOptions(), tickSec));
++    }
++}
+diff --git a/tests/Agc.Tests/SessionActivityTrackerTests.cs b/tests/Agc.Tests/SessionActivityTrackerTests.cs
+new file mode 100644
+index 0000000..ca503a5
+--- /dev/null
++++ b/tests/Agc.Tests/SessionActivityTrackerTests.cs
+@@ -0,0 +1,57 @@
++using Agc.Audio;
++using Xunit;
++
++namespace Agc.Tests;
++
++public class SessionActivityTrackerTests
++{
++    private static KeyValuePair<string, bool> S(string id, bool active) => new(id, active);
++
++    [Fact]
++    public void FirstSnapshot_IsBaselineOnly()
++    {
++        var t = new SessionActivityTracker();
++        Assert.False(t.Observe(new[] { S("a", true), S("b", true) }));
++    }
++
++    [Fact]
++    public void NewActiveSession_TriggersBoundary()
++    {
++        var t = new SessionActivityTracker();
++        t.Observe(new[] { S("a", true) });
++        Assert.True(t.Observe(new[] { S("a", true), S("b", true) }));
++    }
++
++    [Fact]
++    public void InactiveToActive_TriggersBoundary()
++    {
++        var t = new SessionActivityTracker();
++        t.Observe(new[] { S("a", false) });
++        Assert.True(t.Observe(new[] { S("a", true) }));
++    }
++
++    [Fact]
++    public void ActiveToInactive_DoesNotTrigger()
++    {
++        var t = new SessionActivityTracker();
++        t.Observe(new[] { S("a", true) });
++        Assert.False(t.Observe(new[] { S("a", false) }));
++    }
++
++    [Fact]
++    public void NewInactiveSession_DoesNotTrigger()
++    {
++        var t = new SessionActivityTracker();
++        t.Observe(new[] { S("a", true) });
++        Assert.False(t.Observe(new[] { S("a", true), S("b", false) }));
++    }
++
++    [Fact]
++    public void RemovedThenReaddedActive_TriggersAgain()
++    {
++        var t = new SessionActivityTracker();
++        t.Observe(new[] { S("a", true) });
++        t.Observe(System.Linq.Enumerable.Empty<KeyValuePair<string, bool>>());
++        Assert.True(t.Observe(new[] { S("a", true) }));   // 重新出现的 Active 视为新起播
++    }
++}

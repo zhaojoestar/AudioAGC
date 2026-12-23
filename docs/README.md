@@ -12,6 +12,7 @@
 |---|---|
 | 要解决什么问题、算法规格（BS.1770-4 测量、三层增益、限幅） | [`superpowers/specs/2026-09-03-agc-design.md`](superpowers/specs/2026-09-03-agc-design.md) |
 | 系统音量如何映射为输出增益、为何与 AGC 目标解耦 | [`superpowers/specs/2026-12-23-agc-user-volume-decoupling-design.md`](superpowers/specs/2026-12-23-agc-user-volume-decoupling-design.md) |
+| 极轻内容为什么能持续提升、增益上限怎么处理（含安全下行与分段基线校正） | [`superpowers/specs/2026-12-23-agc-unbounded-boost-design.md`](superpowers/specs/2026-12-23-agc-unbounded-boost-design.md) |
 | 每块代码的职责、公共接口契约、逐任务实施步骤 | [`superpowers/plans/2026-09-03-agc-implementation.md`](superpowers/plans/2026-09-03-agc-implementation.md) |
 | 开机自启弹黑窗口的根因与修法（WinExe + PE Subsystem 回归测试） | [`superpowers/specs/2026-09-10-agc-silent-startup-design.md`](superpowers/specs/2026-09-10-agc-silent-startup-design.md) |
 | 静默自启的 TDD 步骤与真机验证清单 | [`superpowers/plans/2026-09-10-agc-silent-startup.md`](superpowers/plans/2026-09-10-agc-silent-startup.md) |
@@ -28,6 +29,8 @@
 | `plans/2026-09-10-agc-silent-startup.md` | 计划 | 2026-09-10 | 已执行 | 7 个任务的 TDD 实施计划 |
 | `specs/2026-12-23-agc-user-volume-decoupling-design.md` | 设计 | 2026-12-23 | 已实施 | 系统音量与 AGC 目标解耦：独立输出增益 |
 | `plans/2026-12-23-agc-user-volume-decoupling.md` | 计划 | 2026-12-23 | 已执行 | TDD 实施步骤 |
+| `specs/2026-12-23-agc-unbounded-boost-design.md` | 设计 | 2026-12-23 | 已实施 | 取消 AGC 正向提升上限（含安全下行、源电平静音门限、分段基线校正） |
+| `plans/2026-12-23-agc-unbounded-boost.md` | 计划 | 2026-12-23 | 已执行 | TDD 实施步骤 |
 
 命名规则：设计文档 `YYYY-MM-DD-<主题>-design.md`，实施计划 `YYYY-MM-DD-<主题>.md`。
 

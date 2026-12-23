@@ -8,6 +8,8 @@
 
 **Tech Stack:** C# / .NET 8（`net8.0-windows10.0.19041.0`）、xUnit、WinForms。
 
+> 执行补充（2026-12-23）：Task 1 质量审查后用户确认加入设计 §7（安全下行、源电平静音门限、分段基线校正）；Task 2 还包含延迟的 AtPositiveClamp/ClampNotifySec 清理。实际实现以设计 §7 与提交记录为准。
+
 ---
 
 ## 文件结构

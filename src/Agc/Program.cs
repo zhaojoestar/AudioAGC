@@ -91,7 +91,7 @@ internal static class Program
         timer.Tick += (_, _) =>
         {
             pipeline.Tick();
-            tray.OnTickUi();          // 内容过轻气泡、图标状态等
+            tray.OnTickUi();          // 图标状态、临时诊断日志等
         };
         timer.Start();
 

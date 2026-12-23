@@ -123,7 +123,7 @@ public class GainControllerTests
     public void ContentDynamic10Lu_IsNotZoomedByController()
     {
         // 内容固有 10 LU 动态（2s 响 -8 / 3s 静 -18 交替）不应被闭环放大成"忽大忽小"：
-        // 目标 -24.4（对应系统音量 20%）；速率预算 2/2 下额外摆动 ≤ 3 LU。
+        // 目标 -24.4（固定目标）；速率预算 2/2 下额外摆动 ≤ 3 LU。
         var c = new GainController(new GainControllerOptions { TargetLufs = -24.4 });
         double gain = 0;
         var win = new double[30]; int wi = 0;

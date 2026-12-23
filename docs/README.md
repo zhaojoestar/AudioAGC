@@ -25,6 +25,8 @@
 | `plans/2026-09-03-agc-implementation.md` | 计划 | 2026-09-03 | 已执行 | 13 个任务的整体实施计划，含全局约束、接口契约与执行修正记录 |
 | `specs/2026-09-10-agc-silent-startup-design.md` | 设计 | 2026-09-10 | 已实施 | 自启黑窗口根因分析与方案对比 |
 | `plans/2026-09-10-agc-silent-startup.md` | 计划 | 2026-09-10 | 已执行 | 7 个任务的 TDD 实施计划 |
+| `specs/2026-12-23-agc-user-volume-decoupling-design.md` | 设计 | 2026-12-23 | 已实施 | 系统音量与 AGC 目标解耦：独立输出增益 |
+| `plans/2026-12-23-agc-user-volume-decoupling.md` | 计划 | 2026-12-23 | 已执行 | TDD 实施步骤 |
 
 命名规则：设计文档 `YYYY-MM-DD-<主题>-design.md`，实施计划 `YYYY-MM-DD-<主题>.md`。
 
@@ -56,7 +58,7 @@ src/Agc/
     AudioFormats.cs       Extensible/IEEE-float 格式判定
     DeviceManager.cs      端点枚举、CABLE 名称分类、默认设备切换、设备变化通知
     PolicyConfigClient.cs IPolicyConfig COM 互操作（设默认播放设备）
-    SystemVolumeBinding.cs 系统音量 → 目标响度映射与静默（COM 生命周期见类注释）
+    SystemVolumeBinding.cs 系统音量 → 输出增益映射与静音（COM 生命周期见类注释）
   Config/               配置（Agc.Config）
     AgcConfig.cs          DTO
     ConfigStore.cs        JSON 读写、范围钳制、损坏备份

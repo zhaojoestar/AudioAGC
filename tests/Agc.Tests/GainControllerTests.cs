@@ -256,4 +256,21 @@ public class GainControllerTests
         Assert.InRange(target, 39.9, 40.1);
         Assert.Equal(2.0, rate, 3);
     }
+
+    [Fact]
+    public void SafetyDown_DuringFrozen_RecoversAfterEvent()
+    {
+        var c = new GainController(new GainControllerOptions { PreheatDurationSec = 0 });
+        var (t1, r1) = c.Update(-2, -2, -16, 34.0, 60.0, frozenHold: true);
+        Assert.Equal(20.0, t1, 3);
+        Assert.Equal(20.0, r1, 3);
+
+        var (t2, r2) = c.Update(-24, -24, -18.4, 26.0, 60.1, frozenHold: true);
+        Assert.Equal(34.0, t2, 3);
+        Assert.Equal(2.0, r2, 3);
+
+        var (t3, r3) = c.Update(-16, -16, -16, 34.0, 60.2, frozenHold: true);
+        Assert.Equal(34.0, t3, 3);
+        Assert.Equal(0.0, r3, 3);
+    }
 }

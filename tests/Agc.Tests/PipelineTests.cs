@@ -379,4 +379,33 @@ public class PipelineTests
         Assert.True(after.GainDb < before.GainDb - 15.0,
             $"极轻→极响应快速回压，before={before.GainDb:F1}, after={after.GainDb:F1}");
     }
+
+    [Fact]
+    public void FrozenSegment_SafetyDown_RecoversGain()
+    {
+        var meter = new LoudnessMeter(new KWeighting());
+        var controller = new GainController(new GainControllerOptions
+        {
+            TargetLufs = -30,
+            PreheatDurationSec = 0,
+        });
+        var pipe = new Pipeline(meter, controller, new GainSmoother(Fs), new PeakLimiter(Fs),
+            new SegmentGate(new SegmentGateOptions()));
+
+        PumpTone(pipe, CalibrateAmp(-45.0), 20.0);
+        var before = pipe.Snapshot();
+        Assert.Equal(SegmentState.Frozen, before.SegmentState);
+        Assert.True(before.GainDb > 12.0, $"安静段应已积累增益，实际 {before.GainDb:F1}");
+
+        PumpTone(pipe, CalibrateAmp(-31.0), 0.4);
+        PumpTone(pipe, CalibrateAmp(-45.0), 1.0);
+        var lowered = pipe.Snapshot();
+        Assert.True(lowered.GainDb < before.GainDb - 2.0,
+            $"响瞬态应触发安全下行，before={before.GainDb:F1}, lowered={lowered.GainDb:F1}");
+
+        PumpTone(pipe, CalibrateAmp(-45.0), 8.0);
+        var after = pipe.Snapshot();
+        Assert.True(after.GainDb > lowered.GainDb + 4.0,
+            $"冻结期安全下行后应恢复增益，lowered={lowered.GainDb:F1}, after={after.GainDb:F1}");
+    }
 }

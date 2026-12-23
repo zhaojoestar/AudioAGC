@@ -33,6 +33,7 @@ public sealed class GainController
     private double _currentTargetDb;
     private double _silenceSeconds, _jumpSeconds;
     private bool _silenceResetPending;
+    private bool _safetyRecovery;
 
     public GainController(GainControllerOptions options, double tickPeriodSec = 0.1)
     {
@@ -53,6 +54,7 @@ public sealed class GainController
         _currentTargetDb = 0;
         _silenceSeconds = 0; _jumpSeconds = 0;
         _silenceResetPending = false;
+        _safetyRecovery = false;
     }
 
     public void SetTargetLufs(double lufs) => _o.TargetLufs = Math.Clamp(lufs, -30, -8);
@@ -74,18 +76,30 @@ public sealed class GainController
         double rate = _o.SlowRateDbPerSec;
         double current = double.IsFinite(actualGainDb) ? actualGainDb : _currentTargetDb;
 
+        if (!frozenHold)
+            _safetyRecovery = false;
+
         // 安全快速下行：极轻内容积累高增益后源突然变响时，按 400ms 瞬时响度立刻回压；
         // 优先于分段冻结/预热/常规三层，避免限幅器长时间顶在 -1 dBFS。
         if (double.IsFinite(momentaryLufs) &&
             momentaryLufs - _o.TargetLufs > _o.SafetyDownOverDb)
         {
             double safeTarget = Math.Max(current + (_o.TargetLufs - momentaryLufs), _o.MinGainDb);
+            if (frozenHold)
+                _safetyRecovery = true;
             return (safeTarget, _o.SafetyDownRateDbPerSec);
         }
 
+        // 冻结期内触发安全下行后进入恢复期：只要短时还没回到目标 ±3 LU，就继续用常规
+        // 三层恢复增益；安全下行本身保持待命（瞬时过冲仍可再次触发）。
+        if (_safetyRecovery && double.IsFinite(shortTermLufs) &&
+            Math.Abs(_o.TargetLufs - shortTermLufs) <= _o.MidToleranceLu)
+            _safetyRecovery = false;
+
         // 分段模式冻结期：仅当集成基线已知且在目标 ±3 LU 内时保持；
         // 基线未知（NaN/Inf）或偏差更大时允许继续校正，否则极轻内容会被段头限制卡住。
-        if (frozenHold && double.IsFinite(integratedLufs) &&
+        // 恢复期（安全下行后短时尚未回稳）跳过冻结，直到短时回到 ±3 LU 后重新冻结。
+        if (frozenHold && !_safetyRecovery && double.IsFinite(integratedLufs) &&
             Math.Abs(_o.TargetLufs - integratedLufs) <= _o.MidToleranceLu)
             return (current, 0.0);
 

@@ -34,6 +34,7 @@ public sealed class SettingsWindow : Form
     private CheckBox _sessionCheck = null!;
     private readonly SmtcSegmentSource _smtcSource;
     private readonly SessionSegmentSource _sessionSource;
+    private readonly Icon _windowIcon;
 
     public SettingsWindow(AgcConfig config, string configPath, DeviceManager devices,
         Pipeline pipeline, AudioEngine engine, SystemVolumeBinding volumeBinding, TrayApp tray,
@@ -48,6 +49,8 @@ public sealed class SettingsWindow : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
+        _windowIcon = AppIcons.LoadWindow();
+        Icon = _windowIcon;
 
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16), FlowDirection = FlowDirection.TopDown };
         Controls.Add(layout);
@@ -229,5 +232,6 @@ public sealed class SettingsWindow : Form
     {
         if (disposing) _uiTimer.Dispose();
         base.Dispose(disposing);
+        if (disposing) _windowIcon.Dispose();
     }
 }

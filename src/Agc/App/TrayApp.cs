@@ -20,6 +20,8 @@ public sealed class TrayApp : ApplicationContext
     private readonly SessionSegmentSource _sessionSource;
 
     private readonly NotifyIcon _icon;
+    private readonly Icon _iconActive;
+    private readonly Icon _iconPaused;
     private bool _paused;
 
     public TrayApp(AgcConfig config, string configPath, DeviceManager devices,
@@ -30,9 +32,11 @@ public sealed class TrayApp : ApplicationContext
         _pipeline = pipeline; _engine = engine; _volumeBinding = volumeBinding; _log = log;
         _smtcSource = smtcSource; _sessionSource = sessionSource;
 
+        _iconActive = AppIcons.LoadTray(paused: false);
+        _iconPaused = AppIcons.LoadTray(paused: true);
         _icon = new NotifyIcon
         {
-            Icon = SystemIcons.Application,          // 可由后续资源替换
+            Icon = _iconActive,
             Text = "AGC · 音量自动稳定中",
             Visible = true
         };
@@ -54,6 +58,7 @@ public sealed class TrayApp : ApplicationContext
         _paused = !_paused;
         _pipeline.Enabled = !_paused;
         _pausedMenuItem.Text = _paused ? "恢复自动音量" : "启动/暂停自动音量";
+        _icon.Icon = _paused ? _iconPaused : _iconActive;
         _icon.Text = StatusText();
         _log.Info(_paused ? "user paused (bypass)" : "user resumed");
     }

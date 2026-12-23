@@ -8,8 +8,15 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+    <!-- 资源管理器 / 任务栏里的 exe 图标 -->
+    <ApplicationIcon>..\..\assets\icon\agc.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 托盘运行时按状态切换，嵌入程序集以免发布后丢文件 -->
+    <EmbeddedResource Include="..\..\assets\icon\agc-tray-active.ico" LogicalName="Agc.Assets.tray-active.ico" />
+    <EmbeddedResource Include="..\..\assets\icon\agc-tray-paused.ico" LogicalName="Agc.Assets.tray-paused.ico" />
   </ItemGroup>
 </Project>

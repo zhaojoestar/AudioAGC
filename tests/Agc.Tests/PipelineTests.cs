@@ -18,15 +18,31 @@ public class PipelineTests
     }
 
     [Fact]
-    public void Bypass_PassesSamplesThroughUnchanged()
+    public void Bypass_SkipsAgcGain_ButLimiterStillProcesses()
     {
         var pipe = New();
-        pipe.Enabled = false;                       // 旁路
+        pipe.Enabled = false;
         var input = TestAudio.Sine(1000, Fs, 0.5, 1.0);
         var left = (float[])input.Clone();
         var right = (float[])input.Clone();
         pipe.Process(new[] { left, right }, input.Length);
-        Assert.Equal(input[1234], left[1234], 4);   // 旁路不动样本
+        // PeakLimiter 的 lookahead 缓冲延迟 N-1 = 479 帧（N=480）；0.5 幅度未触发限幅
+        Assert.Equal(input[2000 - 479], left[2000], 4);
+    }
+
+    [Fact]
+    public void Bypass_StillAppliesOutputGain()
+    {
+        var pipe = New();
+        pipe.Enabled = false;
+        pipe.SetOutputGainDb(-6.0);
+        var input = TestAudio.Sine(1000, Fs, 0.5, 2.0);
+        var left = (float[])input.Clone();
+        var right = (float[])input.Clone();
+        pipe.Process(new[] { left, right }, input.Length);
+        int start = input.Length - Fs / 2;
+        double ratio = Rms(left, start, Fs / 2) / Rms(input, start, Fs / 2);
+        Assert.Equal(Math.Pow(10, -6.0 / 20), ratio, 2);
     }
 
     [Fact]
@@ -65,6 +81,72 @@ public class PipelineTests
         // 直接模拟控制器路径为空壳验证——通过快照断言启用状态即可（行为正确性由 GainControllerTests 覆盖）
         var snap = pipe.Snapshot();
         Assert.False(snap.Enabled == false);
+    }
+
+    [Fact]
+    public void OutputVolume_ScalesOutput_ButAgcMeterAndGainStayUnchanged()
+    {
+        var pipe = New();
+        var input = TestAudio.Sine(1000, Fs, 0.1, 2.0);
+        var l1 = (float[])input.Clone();
+        var r1 = (float[])input.Clone();
+        pipe.Process(new[] { l1, r1 }, input.Length);
+        var before = pipe.Snapshot();
+
+        pipe.SetOutputGainDb(-6.0);
+        var l2 = (float[])input.Clone();
+        var r2 = (float[])input.Clone();
+        pipe.Process(new[] { l2, r2 }, input.Length);
+        var after = pipe.Snapshot();
+
+        Assert.Equal(before.MomentaryLufs, after.MomentaryLufs, 1);
+        Assert.Equal(0.0, after.GainDb, 3);
+        Assert.Equal(-6.0, after.OutputGainDb, 1);
+        int start = input.Length - Fs / 2;
+        double ratio = Rms(l2, start, Fs / 2) / Rms(l1, start, Fs / 2);
+        Assert.Equal(Math.Pow(10, -6.0 / 20), ratio, 2);
+    }
+
+    [Fact]
+    public void OutputVolumeBoost_IsCaughtByLimiter()
+    {
+        var pipe = New();
+        pipe.SetOutputGainDb(8.0);
+        var input = TestAudio.Sine(1000, Fs, 0.8, 1.0);
+        var left = (float[])input.Clone();
+        var right = (float[])input.Clone();
+        pipe.Process(new[] { left, right }, input.Length);
+        float peak = 0;
+        for (int i = input.Length / 2; i < input.Length; i++)
+            peak = Math.Max(peak, Math.Abs(left[i]));
+        // 限幅阈值 -1 dBFS ≈ 0.891；若用户增益在限幅器之后，峰值会是 ~2.0
+        Assert.InRange(peak, 0.5f, 0.92f);
+    }
+
+    [Fact]
+    public void OutputVolume_StillApplies_WhenAgcGainAtRail()
+    {
+        var meter = new LoudnessMeter(new KWeighting());
+        var controller = new GainController(new GainControllerOptions
+        {
+            TargetLufs = -16,
+            PreheatDurationSec = 0,
+            SlowRateDbPerSec = 1000,
+            MidRateDbPerSec = 1000,
+            MidReleaseRateDbPerSec = 1000,
+        });
+        var pipe = new Pipeline(meter, controller, new GainSmoother(Fs), new PeakLimiter(Fs),
+            new SegmentGate(new SegmentGateOptions { Enabled = false }));
+
+        PumpTone(pipe, 0.9, 3.0);
+        var before = pipe.Snapshot();
+        Assert.InRange(before.GainDb, -15.01, -14.5);
+
+        pipe.SetOutputGainDb(-6.0);
+        PumpTone(pipe, 0.9, 1.0);
+        var after = pipe.Snapshot();
+        Assert.InRange(after.GainDb, -15.01, -14.5);      // AGC 仍钉在 -15 轨
+        Assert.Equal(-6.0, after.OutputGainDb, 1);        // 用户增益独立生效
     }
 
     [Fact]
@@ -120,6 +202,32 @@ public class PipelineTests
             {
                 l[s] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
                 r[s] = (float)((rng.NextDouble() * 2 - 1) * 0.1);
+            }
+            pipe.Process(new[] { l, r }, frames);
+            pipe.Tick();
+        }
+    }
+
+    private static double Rms(float[] x, int start, int count)
+    {
+        double sum = 0;
+        for (int i = start; i < start + count; i++) sum += x[i] * (double)x[i];
+        return Math.Sqrt(sum / count);
+    }
+
+    private static void PumpTone(Pipeline pipe, double amplitude, double seconds)
+    {
+        int frames = Fs / 10;
+        int n = (int)Math.Round(seconds * 10);
+        for (int i = 0; i < n; i++)
+        {
+            var l = new float[frames];
+            var r = new float[frames];
+            for (int s = 0; s < frames; s++)
+            {
+                float v = (float)(amplitude * Math.Sin(2 * Math.PI * 1000 * (i * frames + s) / Fs));
+                l[s] = v;
+                r[s] = v;
             }
             pipe.Process(new[] { l, r }, frames);
             pipe.Tick();

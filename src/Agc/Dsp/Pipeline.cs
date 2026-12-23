@@ -2,7 +2,7 @@ namespace Agc.Dsp;
 
 public struct PipelineStats
 {
-    public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb, TargetDb;
+    public double MomentaryLufs, ShortTermLufs, IntegratedLufs, GainDb, TargetDb, OutputGainDb;
     public bool Enabled, AtPositiveClamp, IsSilent, Muted;
     public SegmentState SegmentState;
 }
@@ -15,10 +15,13 @@ public sealed class Pipeline
     private readonly PeakLimiter _limiter;
     private readonly SegmentGate _gate;
     private readonly double _tickPeriod;
+    private readonly GainSmoother _volumeSmoother = new();   // 用户输出增益平滑（固定 48k）
+    private const double VolumeRampDbPerSec = 200.0;         // 14 dB ≈ 70 ms，避免滑块步进咔哒
 
     // 跨线程共享（音频线程写/读、控制线程写），一律用 Volatile 操作
     private bool _enabled = true;
     private bool _muted;
+    private double _outputGainDb;
     private double _targetDb;
     private double _maxRateDbPerSec;
     private double _elapsed;
@@ -60,14 +63,20 @@ public sealed class Pipeline
                 Array.Clear(channels[c], 0, frameCount);
             return;
         }
+        double volumeDb = Volatile.Read(ref _outputGainDb);
+
         if (!Volatile.Read(ref _enabled))
         {
-            _smoother.Reset();     // 旁路：完全直通
+            _smoother.Reset();     // 旁路：AGC 不施加增益；用户音量与峰值保护仍生效
+            _volumeSmoother.Apply(channels, frameCount, volumeDb, VolumeRampDbPerSec);
+            _limiter.Process(channels, frameCount);
             return;
         }
+
         _smoother.Apply(channels, frameCount, Volatile.Read(ref _targetDb), Volatile.Read(ref _maxRateDbPerSec));
-        _meter.Process(channels, frameCount);   // 闭环：测量点在增益之后
-        _limiter.Process(channels, frameCount); // 最后限幅
+        _meter.Process(channels, frameCount);   // 闭环：测量点在用户音量之前
+        _volumeSmoother.Apply(channels, frameCount, volumeDb, VolumeRampDbPerSec);
+        _limiter.Process(channels, frameCount); // 最后限幅（在用户音量之后）
         Volatile.Write(ref _snapGain, _smoother.CurrentGainDb);
         Volatile.Write(ref _snapTarget, Volatile.Read(ref _targetDb));
         Volatile.Write(ref _snapMomentary, _meter.MomentaryLUFS);
@@ -109,6 +118,9 @@ public sealed class Pipeline
 
     public void SetTargetLufs(double lufs) => _controller.SetTargetLufs(lufs);
 
+    /// 系统音量映射后的独立输出增益（dB，AGC 之后、限幅之前）。不参与 AGC 闭环。
+    public void SetOutputGainDb(double db) => Volatile.Write(ref _outputGainDb, Math.Clamp(db, -60.0, 12.0));
+
     /// 静音：输出全零（0% 目标）；恢复时从零增益+干净集成窗重新起步，避免爆音/旧基准拖尾
     public void SetMute(bool m)
     {
@@ -124,6 +136,7 @@ public sealed class Pipeline
         IntegratedLufs = Volatile.Read(ref _snapIntegrated),
         GainDb = Volatile.Read(ref _snapGain),
         TargetDb = Volatile.Read(ref _snapTarget),
+        OutputGainDb = _volumeSmoother.CurrentGainDb,
         Enabled = Volatile.Read(ref _enabled),
         AtPositiveClamp = Volatile.Read(ref _snapClamp),
         IsSilent = Volatile.Read(ref _snapSilent),
